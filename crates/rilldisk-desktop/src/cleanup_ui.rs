@@ -1097,9 +1097,11 @@ mod tests {
                     app.logic(ui.ctx(), &mut frame);
                     app.ui(ui, &mut frame);
                 });
-                output.viewport_output[&egui::ViewportId::ROOT]
+                let commands = output.viewport_output[&egui::ViewportId::ROOT]
                     .commands
-                    .clone()
+                    .clone();
+                output.drop_without_applying_deltas();
+                commands
             };
             assert!(commands.contains(&egui::ViewportCommand::CancelClose));
             assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
@@ -1111,7 +1113,8 @@ mod tests {
 
             finish_tx.send(()).unwrap();
             worker.join().unwrap();
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui, &mut frame));
+            ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui, &mut frame))
+                .drop_without_applying_deltas();
             let report = &app.cleanup.result.as_ref().unwrap().report;
             assert!(report.cancelled);
             assert_eq!(report.items.len(), 2);
