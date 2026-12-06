@@ -54,6 +54,10 @@ pub enum Step {
     Menu(Target),
     /// Close an open menu (Escape).
     CloseMenu,
+    /// Press and release a key.
+    Key(egui::Key),
+    /// Until a scan is running (true) or none is (false).
+    WaitScan(bool),
     /// Clean up: show one category (or everything).
     Filter(Option<Category>),
     /// Clean up: show the safe half or the Review-first half.
@@ -377,6 +381,36 @@ impl Tour {
                 ChartKind(Chart::Map),
                 Wait(10),
                 Shot("navigation-dark"),
+                Quit,
+            ],
+        )
+    }
+
+    /// Stopping a rescan (`--tour stop-rescan`): F5, then Escape while it runs.
+    /// Needs a folder that takes a few seconds to scan, such as the 1M-file
+    /// fixture of `make_fixture`: a rescan that ends first is not stopped.
+    pub fn stop_rescan(dir: PathBuf) -> Self {
+        use Step::*;
+        Self::with_steps(
+            dir,
+            vec![
+                Theme(true),
+                WaitData,
+                PointerAway,
+                Wait(20),
+                Shot("stop-rescan-before"),
+                Record(true),
+                Wait(12),
+                Key(egui::Key::F5),
+                WaitScan(true),
+                Wait(2),
+                Key(egui::Key::Escape),
+                Shot("stop-rescan-stopping"),
+                WaitScan(false),
+                Wait(1),
+                Shot("stop-rescan-after"),
+                Wait(45),
+                Record(false),
                 Quit,
             ],
         )
@@ -951,6 +985,23 @@ pub fn advance(app: &mut RillApp, ctx: &egui::Context) {
                         modifiers: Default::default(),
                     });
                 }
+            }
+        }
+        Step::WaitScan(running) => {
+            if app.scan_control().is_some() != running {
+                app.tour = Some(tour);
+                return;
+            }
+        }
+        Step::Key(key) => {
+            for pressed in [true, false] {
+                app.injected.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
             }
         }
         Step::CloseMenu => {
