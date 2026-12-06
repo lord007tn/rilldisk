@@ -3686,6 +3686,16 @@ impl RillApp {
 
 impl eframe::App for RillApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|input| input.viewport().close_requested()) {
+            if let Some(running) = &self.running {
+                running.control.cancel();
+            }
+            // eframe tears down the renderer and scan state before destroying
+            // the window. Hide it first so that work doesn't hold up closing.
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
         let ctx = ui.ctx().clone();
         if self.applied != Some((self.identity, self.dark)) {
             style::apply(&ctx, self.identity, self.dark);
