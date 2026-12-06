@@ -74,6 +74,17 @@ fn guard() -> Guard {
 }
 
 impl CleanupUi {
+    pub fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Let the current folder finish and skip any remaining removals.
+    pub fn cancel_running(&self) -> bool {
+        let Some(job) = &self.job else { return false };
+        job.control.cancel();
+        true
+    }
+
     /// A dialog is open or a cleanup is running: keyboard shortcuts stay off.
     pub fn modal_open(&self) -> bool {
         self.confirm.is_some() || self.job.is_some() || self.result.is_some()
@@ -1011,6 +1022,106 @@ pub mod tour {
     }
 
     pub fn busy(app: &RillApp) -> bool {
-        app.cleanup.job.is_some()
+        app.cleanup.is_running()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App as _;
+    use std::{fs, time::Duration};
+
+    #[test]
+    fn closing_during_cleanup_finishes_the_current_item_and_shows_the_report() {
+        for minimized in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            for name in ["app-a", "app-b"] {
+                let project = fixture.path().join(name);
+                fs::create_dir_all(project.join("node_modules")).unwrap();
+                fs::write(project.join("package.json"), b"{}").unwrap();
+                fs::write(project.join("node_modules/package.js"), [0_u8; 4096]).unwrap();
+            }
+            let snapshot =
+                rilldisk_core::scan(fixture.path(), Default::default(), Arc::default()).unwrap();
+            let reclaim = rilldisk_core::find_reclaimable(&snapshot, 0);
+            let selected: Vec<_> = reclaim.candidates.iter().map(|c| c.entry_id).collect();
+            assert_eq!(selected.len(), 2);
+
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let tour = crate::capture::Tour::idle(fixture.path().join("capture"));
+            let mut app = RillApp::new(&cc, None, Some(false), None, Some(tour));
+            let mut frame = eframe::Frame::_new_kittest();
+            app.install(Data::analyze(snapshot));
+
+            let mode = CleanupMode::Trash;
+            let data = app.data.as_ref().unwrap().clone();
+            let control = Arc::new(CleanupControl::default());
+            let (tx, rx) = mpsc::channel();
+            app.cleanup.job = Some(Job {
+                data: data.clone(),
+                mode,
+                control: control.clone(),
+                rx,
+            });
+            let (started_tx, started_rx) = mpsc::channel();
+            let (finish_tx, finish_rx) = mpsc::channel();
+            let timeout = Duration::from_secs(5);
+            let worker = std::thread::spawn(move || {
+                let report = cleanup::execute_with(
+                    &data.snapshot,
+                    &reclaim,
+                    &selected,
+                    mode,
+                    &Guard::built_in(),
+                    &control,
+                    &mut |_, _| {
+                        started_tx.send(()).unwrap();
+                        finish_rx.recv_timeout(timeout).map_err(|e| e.to_string())
+                    },
+                );
+                tx.send((report, None)).unwrap();
+            });
+            started_rx.recv_timeout(timeout).unwrap();
+
+            let mut close = egui::RawInput::default();
+            let viewport = close.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.events.push(egui::ViewportEvent::Close);
+            viewport.minimized = Some(minimized);
+            let commands = if minimized {
+                let output = ctx.run_logic(&close, |ctx| app.logic(ctx, &mut frame));
+                output.viewport_commands[&egui::ViewportId::ROOT].clone()
+            } else {
+                let output = ctx.run_ui(close.clone(), |ui| {
+                    app.logic(ui.ctx(), &mut frame);
+                    app.ui(ui, &mut frame);
+                });
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .clone()
+            };
+            assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+            assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
+            assert_eq!(
+                commands.contains(&egui::ViewportCommand::Minimized(false)),
+                minimized
+            );
+            assert!(app.cleanup.is_running());
+
+            finish_tx.send(()).unwrap();
+            worker.join().unwrap();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui, &mut frame));
+            let report = &app.cleanup.result.as_ref().unwrap().report;
+            assert!(report.cancelled);
+            assert_eq!(report.items.len(), 2);
+            assert!(matches!(report.items[0].outcome, Outcome::Removed { .. }));
+            assert!(matches!(report.items[1].outcome, Outcome::NotRun));
+
+            let output = ctx.run_logic(&close, |ctx| app.logic(ctx, &mut frame));
+            let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
+            assert!(!commands.contains(&egui::ViewportCommand::CancelClose));
+            assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
+        }
     }
 }

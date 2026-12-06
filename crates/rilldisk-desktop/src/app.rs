@@ -3744,15 +3744,33 @@ impl RillApp {
 }
 
 impl eframe::App for RillApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if ui.input(|input| input.viewport().close_requested()) {
-            if let Some(running) = &self.running {
-                running.control.cancel();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let (close_requested, minimized) = ctx.input(|input| {
+            (
+                input.viewport().close_requested(),
+                input.viewport().minimized,
+            )
+        });
+        if !close_requested {
+            return;
+        }
+        if self.cleanup.cancel_running() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if minimized == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             }
-            // eframe tears down the renderer and scan state before destroying
-            // the window. Hide it first so that work doesn't hold up closing.
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
+        if let Some(running) = &self.running {
+            running.control.cancel();
+        }
+        // eframe tears down the renderer and scan state before destroying
+        // the window. Hide it first so that work doesn't hold up closing.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|input| input.viewport().close_requested()) && !self.cleanup.is_running() {
             return;
         }
         let ctx = ui.ctx().clone();

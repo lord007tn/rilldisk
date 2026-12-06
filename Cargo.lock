@@ -3320,6 +3320,7 @@ dependencies = [
  "rilldisk-core",
  "rilldisk-mcp-setup",
  "rilldisk-update",
+ "tempfile",
  "windows-sys 0.61.2",
  "winresource",
 ]
