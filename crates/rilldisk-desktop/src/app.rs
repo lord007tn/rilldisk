@@ -244,6 +244,16 @@ pub struct RillApp {
     git: worktrees::GitChecks,
 }
 
+/// Free `value` on another thread. Results hold one allocation per scanned
+/// name, so dropping a large scan on the UI thread would stall its frames.
+fn retire<T: Send + 'static>(value: T) -> Option<std::thread::JoinHandle<()>> {
+    // If no thread can be started, the value is freed here instead.
+    std::thread::Builder::new()
+        .name("rilldisk-free".into())
+        .spawn(move || drop(value))
+        .ok()
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -453,6 +463,18 @@ impl RillApp {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(running) = &self.running {
             match running.rx.try_recv() {
+                Ok(Ok(data)) if self.keeps_previous(&data) => {
+                    // A stopped rescan read only part of the folder. The results
+                    // on screen came from a scan that ran to its end: keep them.
+                    self.running = None;
+                    retire(data);
+                    self.show_after_scan();
+                    self.toast = Some((
+                        "Rescan stopped. Still showing the previous results".into(),
+                        ctx.input(|i| i.time),
+                        false,
+                    ));
+                }
                 Ok(Ok(data)) => {
                     let long = running.started.elapsed().as_secs() >= 10;
                     let id = running.control.live_focus();
@@ -580,19 +602,42 @@ impl RillApp {
         self.generation += 1;
         self.search_results = None;
         self.picked.clear();
-        self.data = Some(Arc::new(data));
-        match self.after_scan.take() {
-            Some((tab, category)) => {
-                self.tab = tab;
-                self.category_filter = category;
-                self.cleanup_view = CleanupView::for_category(category);
-            }
-            None if self.tab == Tab::Search || self.tab == Tab::Issues => self.tab = Tab::Overview,
-            None => {}
+        // Freeing millions of names takes long enough to drop frames.
+        retire(self.data.replace(Arc::new(data)));
+        if !self.show_after_scan() && (self.tab == Tab::Search || self.tab == Tab::Issues) {
+            self.tab = Tab::Overview;
+        }
+    }
+
+    /// Go where the scan was started for (a tab, a place picked while it ran).
+    /// True when a tab was asked for.
+    fn show_after_scan(&mut self) -> bool {
+        let asked = self.after_scan.take();
+        if let Some((tab, category)) = asked {
+            self.tab = tab;
+            self.category_filter = category;
+            self.cleanup_view = CleanupView::for_category(category);
         }
         if let Some(path) = self.pending_open.take() {
             self.open_in_results(&path);
         }
+        asked.is_some()
+    }
+
+    /// Stopping a rescan keeps the results on screen when they came from a scan
+    /// that ran to its end; a stopped scan then has nothing better to show.
+    fn rescan_keeps_results(&self) -> bool {
+        self.rescanning()
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|shown| !shown.snapshot.summary.cancelled)
+    }
+
+    /// `finished` is a stopped rescan whose partial result must not replace
+    /// the results on screen.
+    fn keeps_previous(&self, finished: &Data) -> bool {
+        finished.snapshot.summary.cancelled && self.rescan_keeps_results()
     }
 
     /// Show `path` inside the current results. False when they do not cover it.
@@ -1383,19 +1428,31 @@ impl RillApp {
                 seconds: running.started.elapsed().as_secs_f64(),
             };
             let control = running.control.clone();
+            let stopping = control.is_cancelled();
+            let keeps = self.rescan_keeps_results();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Rescanning · {}", progress.summary()))
-                        .font(style::regular(12.0))
-                        .color(t().dim),
+                    RichText::new(if stopping {
+                        "Stopping the rescan…".to_string()
+                    } else {
+                        format!("Rescanning · {}", progress.summary())
+                    })
+                    .font(style::regular(12.0))
+                    .color(t().dim),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if w::button(ui, Kind::Ghost, Some(Icon::Stop), "Stop")
-                        .on_hover_text("Stop and keep what was found (Esc)")
-                        .clicked()
-                    {
-                        control.cancel();
-                    }
+                    ui.add_enabled_ui(!stopping, |ui| {
+                        if w::button(ui, Kind::Ghost, Some(Icon::Stop), "Stop")
+                            .on_hover_text(if keeps {
+                                "Stop and keep the results shown (Esc)"
+                            } else {
+                                "Stop and keep what was found (Esc)"
+                            })
+                            .clicked()
+                        {
+                            control.cancel();
+                        }
+                    });
                 });
             });
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
@@ -1447,12 +1504,14 @@ impl RillApp {
             ui.label(RichText::new("Scan in progress").font(style::semibold(16.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if w::button(ui, Kind::Soft, Some(Icon::Stop), "Stop")
-                    .on_hover_text("Stop and keep what was found (Esc)")
-                    .clicked()
-                {
-                    control.cancel();
-                }
+                ui.add_enabled_ui(!control.is_cancelled(), |ui| {
+                    if w::button(ui, Kind::Soft, Some(Icon::Stop), "Stop")
+                        .on_hover_text("Stop and keep what was found (Esc)")
+                        .clicked()
+                    {
+                        control.cancel();
+                    }
+                });
                 let mut allocated = self.allocated;
                 if w::segmented(
                     ui,
@@ -4968,6 +5027,85 @@ mod tests {
                 .0
                 .contains("not in the new results")
         );
+    }
+
+    /// What a scan of `root` hands back when it is stopped before reading anything.
+    fn stopped(root: &Path) -> Data {
+        let control = Arc::new(ScanControl::default());
+        control.cancel();
+        let data = Data::analyze(scan(root, ScanOptions::default(), control).unwrap());
+        assert!(data.snapshot.summary.cancelled);
+        data
+    }
+
+    #[test]
+    fn stopping_a_rescan_keeps_the_results_of_the_finished_scan() {
+        let mut d = Driver::new("rescan-stop");
+        d.click_row("Projects");
+        let shown = d.app.data.clone().unwrap();
+        let (zoom, entries) = (d.app.zoom, shown.snapshot.entries.len());
+        let root = d.root.display().to_string();
+        let scan = d.app.preview_scan(&root, crate::capture::preview_views());
+        assert!(d.app.rescanning());
+        d.press(egui::Key::Escape);
+        assert!(d.app.scan_control().unwrap().is_cancelled());
+        assert!(d.app.running.is_some(), "the scan is still handing back");
+
+        scan.send(Ok(stopped(&d.root))).unwrap();
+        d.run(Vec::new());
+        assert!(d.app.running.is_none());
+        let data = d.app.data.clone().unwrap();
+        assert!(Arc::ptr_eq(&data, &shown), "the finished scan stays");
+        assert_eq!(data.snapshot.entries.len(), entries);
+        assert_eq!(d.app.zoom, zoom, "and so does the folder shown");
+        assert!(d.app.toast.as_ref().unwrap().0.contains("Rescan stopped"));
+    }
+
+    #[test]
+    fn a_stopped_scan_still_replaces_other_or_stopped_results() {
+        // A rescan that ran to its end replaces the results as before.
+        let mut d = Driver::new("rescan-replace");
+        let root = d.root.display().to_string();
+        let first = d.app.data.clone().unwrap();
+        let scan = d.app.preview_scan(&root, crate::capture::preview_views());
+        scan.send(Ok(Data::analyze(snapshot(&d.root)))).unwrap();
+        d.run(Vec::new());
+        assert!(!Arc::ptr_eq(d.app.data.as_ref().unwrap(), &first));
+
+        // Results of a stopped scan are partial already: the newer stop wins.
+        d.app.install(stopped(&d.root));
+        let partial = d.app.data.clone().unwrap();
+        let scan = d.app.preview_scan(&root, crate::capture::preview_views());
+        scan.send(Ok(stopped(&d.root))).unwrap();
+        d.run(Vec::new());
+        assert!(!Arc::ptr_eq(d.app.data.as_ref().unwrap(), &partial));
+
+        // A stopped scan of another folder is all there is to show for it.
+        d.app.install(Data::analyze(snapshot(&d.root)));
+        let elsewhere = d.root.join("Projects");
+        let scan = d.app.preview_scan(
+            &elsewhere.display().to_string(),
+            crate::capture::preview_views(),
+        );
+        assert!(!d.app.rescanning());
+        scan.send(Ok(stopped(&elsewhere))).unwrap();
+        d.run(Vec::new());
+        let data = d.app.data.clone().unwrap();
+        assert!(data.snapshot.summary.cancelled);
+        assert_eq!(data.snapshot.summary.root, elsewhere);
+    }
+
+    #[test]
+    fn replaced_results_are_freed_off_the_ui_thread() {
+        struct Freed(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Freed {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::retire(Freed(tx)).unwrap().join().unwrap();
+        assert_ne!(rx.recv().unwrap(), std::thread::current().id());
     }
 
     #[test]
