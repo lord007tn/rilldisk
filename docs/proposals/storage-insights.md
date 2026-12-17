@@ -24,13 +24,20 @@ detection. This is neither a snapshot nor a comparison of security attributes,
 alternate streams or other metadata. A match grants no permission to remove
 either file and conveys no estimate of recoverable space.
 
+The desktop may use the same comparison for a pair shown in Plan & compare.
+Discovery uses only metadata. Show both paths before offering a separate
+button to read and compare their contents. Never start a comparison on a
+scan, automatically advance to a new pair or suggest removal from a match.
+The Windows executable check is also available through an explicit planning
+checkbox. It applies to that preview only.
+
 ## Workspaces
 
 The existing read-only Git status check also requests ignored entries. An ignored item blocks checked worktree removal even when it resembles generated output. Never infer an open thread from a directory name or infer inactivity from an absent process. Generated folders can be reviewed separately. A plan is not an archive or a backup.
 
 ## Windows executable locations
 
-Only an explicit CLI request with --check-processes may enumerate process IDs
+Only a checked desktop option or an explicit CLI request with --check-processes may enumerate process IDs
 and query executable locations with limited query rights. Check candidate
 folders against the parents of running executables. Keep matching worktrees
 and their generated folders out of that plan. Never report process names,

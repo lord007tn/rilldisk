@@ -45,6 +45,7 @@ pub fn run(
     snapshot: &Snapshot,
     report: &ReclaimReport,
     options: Options,
+    recheck: impl FnOnce() -> Result<()>,
 ) -> Result<u8> {
     if snapshot.summary.cancelled {
         bail!("the scan was cancelled; nothing was removed");
@@ -91,7 +92,7 @@ pub fn run(
     if !options.yes {
         if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
             bail!(
-                "refusing to remove {} folders without confirmation: stdin is not a terminal. Review the list with `rilldisk reclaim`, then pass --yes",
+                "refusing to remove {} folders without confirmation: stdin is not a terminal. run interactively to review the list",
                 plan.items.len()
             );
         }
@@ -161,6 +162,7 @@ pub fn run(
         }
     }
     drop(err);
+    recheck()?;
     // The prompt may have stayed open for a while: read the protected-paths file
     // again, so a path protected in the meantime is still refused.
     let mut guard = Guard::system();

@@ -7,16 +7,16 @@ cleanup flow. [Scope and privacy](docs/proposals/storage-insights.md)
 
 | Area | Available in this branch | Next validation or capability |
 | --- | --- | --- |
-| Space goal | Additional bytes, minimum idle age, preview and shortfall | Compare rebuild costs and offer plans by risk |
-| Accounting | Selection accounting, CLI link count verification, available space before and after | Extend verification to desktop and test quotas |
-| Workspaces | Git ignored-item checks, generated-folder review and Windows CLI executable detection | Editor and agent ownership and a verified recovery workflow |
-| History | In-memory desktop baseline, CLI multi-scan history from explicit files, two-scan MCP comparison | Durable opt-in local history, retention and change attribution |
-| Budgets | CLI logical budget, exit code and median growth forecast | Forecast calibration, opt-in alerts and per-project policies |
+| Space goal | Additional bytes, minimum idle age, preview and shortfall | Compare rebuild costs beyond the desktop cache-only option |
+| Accounting | Selection accounting, desktop and CLI link count verification, available space before and after | Test quotas and concurrent writes |
+| Workspaces | Git ignored-item checks, generated-folder review and Windows CLI executable detection | Native editor and agent integrations beyond explicit ownership exports |
+| History | In-memory desktop baseline, CLI history store and explicit files, two-scan MCP comparison | Desktop persistence, retention and deeper change attribution |
+| Budgets | Saved project budgets, overrun exit code and median growth forecast | Forecast calibration, opt-in alerts and per-project policies |
 | Exploration | Search by size, age, folder, extension and common file groups | Accessible filters, localization and application-level views |
-| Duplicate discovery | Review names and sizes, explicitly compare the contents of two selected files | Accessible desktop review |
-| Virtual disks | Find common image formats with type:vm | Distinguish host allocation from guest usage and protect mounted data |
+| Duplicate discovery | Review names and sizes, explicitly compare the contents of two selected files | Keyboard and screen reader testing of desktop comparisons |
+| Virtual disks | Host inventory, possible WSL and Docker image hints, optional Docker usage import | Distinguish host allocation from guest usage and protect mounted data |
 | Performance | Bounded top results for search | Journal recovery tests, high-entry-count profiling and incremental refresh |
-| Distribution | Native installers and portable packages | Signing, package channels and platform verification |
+| Distribution | Native installers, optional Windows signing and Scoop manifest generation | Trusted certificate, channel publication and platform verification |
 
 Track the time to the first useful plan, how often a goal is reached, the
 observed change in available space and later regrowth in reproducible fixtures.
@@ -24,6 +24,12 @@ Keep concurrent writes, incomplete scans and recoverable Trash separate.
 An archived workspace must pass a test restore before it counts as recoverable.
 No automatic data collection is required. Run the [synthetic planning
 check](CONTRIBUTING.md) to exercise a shortfall and three common exclusions.
+
+The [CLI recovery workflow](docs/workspace-recovery.md) now supports
+detached checkpoints, independent test restores and interactive hibernation
+of eligible build output. In-app Trash restore and support for more Git
+layouts are separate work. [Arabic instructions](docs/guide-ar.md) cover
+the current English interface.
 
 ## Product experiments
 

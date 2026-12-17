@@ -417,3 +417,177 @@ fn running_executable_protects_its_worktree_including_sibling_outputs() {
     assert!(guarded["items"].as_array().unwrap().is_empty());
     assert_eq!(guarded["proposal"]["estimated_bytes"], 0);
 }
+
+#[test]
+fn explicit_owners_budget_and_virtual_disks_stay_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let store = temp.path().join("history");
+    fs::create_dir(&store).unwrap();
+    let wt = root.join("checkout");
+    fs::create_dir_all(wt.join("target")).unwrap();
+    fs::write(wt.join(".git"), "gitdir: elsewhere").unwrap();
+    fs::write(wt.join("Cargo.toml"), "[package]").unwrap();
+    fs::write(wt.join("target/app"), vec![1; 32768]).unwrap();
+    fs::write(root.join("ext4.vhdx"), vec![0; 4096]).unwrap();
+    let run = |command: &str, args: &[&str], expected| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rilldisk"))
+            .arg(command)
+            .arg(&root)
+            .args(args)
+            .env("LOCALAPPDATA", temp.path())
+            .env("HOME", temp.path())
+            .env("XDG_STATE_HOME", temp.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if expected == 1 {
+            return serde_json::Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let owner = temp.path().join("owner.json");
+    fs::write(
+        &owner,
+        serde_json::json!([{"workspace":wt.canonicalize().unwrap(),"client":"editor"}]).to_string(),
+    )
+    .unwrap();
+    let path = owner.to_str().unwrap();
+    let listed = run("workspaces", &["--owners", path], 0);
+    assert_eq!(
+        listed["declared_owners"]["worktrees"][0]["client"],
+        "editor"
+    );
+    let plan = run(
+        "plan",
+        &["--owners", path, "--idle-days", "0", "--recover", "1MB"],
+        0,
+    );
+    assert!(plan["items"].as_array().unwrap().is_empty());
+    fs::write(&owner, "[]oops").unwrap();
+    run("workspaces", &["--owners", path], 1);
+    let dir = store.to_str().unwrap();
+    run("history", &["--store", dir, "--budget", "1KB"], 0);
+    fs::write(wt.join("project.txt"), vec![9; 111]).unwrap();
+    let row = run("history", &["--store", dir, "--fail-over-budget"], 4);
+    assert_eq!(row["budget_bytes"], 1024);
+    assert_eq!(row["previous_scans"], 1);
+    assert_eq!(row["folders"][0]["name"], "checkout");
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 2);
+    let usage = temp.path().join("df.jsonl");
+    fs::write(
+        &usage,
+        r#"{"Type":"Images","Size":"2GB","Reclaimable":"500MB"}"#,
+    )
+    .unwrap();
+    let disks = run(
+        "virtual-disks",
+        &["--docker-usage", usage.to_str().unwrap()],
+        0,
+    );
+    assert_eq!(disks["images"][0]["hint"], "possible_wsl");
+    assert!(disks["images"][0]["guest_used_bytes"].is_null());
+    assert_eq!(disks["docker_export"][0]["size"], "2GB");
+}
+
+#[test]
+fn rehearsal_and_hibernation_require_live_copies_and_confirmation() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let project = t.path().join("project");
+    fs::create_dir_all(project.join("target")).unwrap();
+    fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+    fs::write(project.join(".gitignore"), "target/\n").unwrap();
+    fs::write(project.join("target/build"), vec![8; 65536]).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&project)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let invoke = |args: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rilldisk"))
+            .current_dir(t.path())
+            .env("LOCALAPPDATA", t.path())
+            .env("HOME", t.path())
+            .env("XDG_STATE_HOME", t.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if success {
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        } else {
+            serde_json::Value::Null
+        }
+    };
+    invoke(&["checkpoint", "project", "backup"], false);
+    assert!(!t.path().join("backup").exists());
+    let checkpoint = invoke(
+        &["checkpoint", "project", "backup", "--read-contents"],
+        true,
+    );
+    let receipt = checkpoint["sha256"].as_str().unwrap();
+    invoke(
+        &[
+            "restore",
+            "backup",
+            "restored",
+            "--receipt",
+            receipt,
+            "--read-contents",
+        ],
+        true,
+    );
+    let mut args = vec![
+        "hibernate",
+        "project",
+        "--checkpoint",
+        "backup",
+        "--restored",
+        "restored",
+        "--receipt",
+        receipt,
+        "--read-contents",
+        "--idle-days",
+        "0",
+    ];
+    let plan = invoke(&args, true);
+    assert_eq!(plan["build_folders"].as_array().unwrap().len(), 1);
+    args.push("--move-to-trash");
+    invoke(&args, false);
+    args.pop();
+    assert!(project.join("target/build").exists());
+    fs::write(project.join("target/new"), "late work").unwrap();
+    invoke(&args, false);
+    assert!(project.join("target/new").exists());
+}

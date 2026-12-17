@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Explicit CLI file reads. Never called by scanning, cleanup or MCP.
+//! Explicitly requested file reads. Never called by scanning, cleanup or MCP.
 use std::{
     fs::File,
     io::{self, Read},

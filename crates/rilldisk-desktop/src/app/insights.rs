@@ -7,11 +7,23 @@ use rilldisk_core::{
 };
 use std::sync::{Arc, mpsc};
 
+struct PlanPreview {
+    proposal: Proposal,
+    amounts: std::collections::HashMap<usize, u64>,
+    processes: Option<rilldisk_core::activity::Activity>,
+}
+
+type PreviewResult = Result<PlanPreview, String>;
+
 pub(super) struct Panel {
+    duplicates: Duplicates,
     goal_mb: u64,
     idle_days: u64,
-    plan: Option<Proposal>,
-    pending: Option<mpsc::Receiver<Proposal>>,
+    verify_links: bool,
+    check_processes: bool,
+    caches_only: bool,
+    plan: Option<PreviewResult>,
+    pending: Option<mpsc::Receiver<PreviewResult>>,
     baseline: Option<Baseline>,
     comparison: Option<Result<Vec<String>, String>>,
 }
@@ -19,8 +31,12 @@ pub(super) struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            duplicates: Duplicates::default(),
             goal_mb: 1024,
             idle_days: 14,
+            verify_links: false,
+            check_processes: false,
+            caches_only: false,
             plan: None,
             pending: None,
             baseline: None,
@@ -31,6 +47,7 @@ impl Default for Panel {
 
 impl Panel {
     pub(super) fn reset_scan(&mut self) {
+        self.duplicates = Duplicates::default();
         self.pending = None;
         self.plan = None;
         self.comparison = None;
@@ -50,7 +67,7 @@ impl RillApp {
     }
 
     pub(crate) fn review_plan(&mut self) {
-        let Some(plan) = self.insights.plan.as_ref() else {
+        let Some(Ok(PlanPreview { proposal: plan, .. })) = self.insights.plan.as_ref() else {
             return;
         };
         let Some(data) = &self.data else {
@@ -76,10 +93,38 @@ impl RillApp {
         let idle = self.insights.idle_days;
         self.insights.pending = Some(rx);
         self.insights.plan = None;
+        let verify = self.insights.verify_links;
+        let processes = self.insights.check_processes;
+        let caches = self.insights.caches_only;
         std::thread::spawn(move || {
-            let plan =
-                insights::propose(&data.snapshot, &data.reclaim, goal, idle, &Guard::system());
-            let _ = tx.send(plan);
+            let preview = || -> PreviewResult {
+                let mut report = data.reclaim.clone();
+                let mut guard = Guard::system();
+                let active = processes
+                    .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                if caches {
+                    report.retain(|c| c.safety != rilldisk_core::Safety::Regenerable);
+                }
+                if verify {
+                    report = insights::check_plan_links(&data.snapshot, report, idle, &guard)
+                        .map_err(|e| e.to_string())?
+                        .0;
+                }
+                let proposal = insights::propose(&data.snapshot, &report, goal, idle, &guard);
+                let amounts = report
+                    .candidates
+                    .iter()
+                    .map(|c| (c.entry_id, c.exclusive_bytes))
+                    .collect();
+                Ok(PlanPreview {
+                    proposal,
+                    amounts,
+                    processes: active,
+                })
+            };
+            let _ = tx.send(preview());
             ctx.request_repaint();
         });
     }
@@ -109,6 +154,7 @@ impl RillApp {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 self.goal_card(ui, data, &mut actions);
                 self.compare_card(ui, data);
+                self.insights.duplicates.show(ui, data);
                 self.workspace_card(ui, data, &mut actions);
             });
         actions
@@ -124,7 +170,13 @@ impl RillApp {
                     .font(style::semibold(22.0))
                     .color(th.text),
             );
-            ui.label("Review idle build output and caches first. Keep the checkout.");
+            ui.horizontal_wrapped(|ui|{
+                let mut changed=ui.checkbox(&mut self.insights.caches_only,"Caches only").on_hover_text("Exclude build output and installed dependencies.").changed();
+                changed |= ui.checkbox(&mut self.insights.verify_links,"Verify hard links").on_hover_text("Check eligible files for links outside this scan. This can take longer.").changed();
+                #[cfg(windows)]
+                {changed |= ui.checkbox(&mut self.insights.check_processes,"Check running programs").on_hover_text("Check executable locations locally. Editors and terminals installed elsewhere can still use a project.").changed();}
+                if changed{self.insights.plan=None;self.insights.pending=None;}
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Recover");
                 let goal = ui
@@ -160,13 +212,22 @@ impl RillApp {
                     "Scan incomplete. Resolve missing folders and rescan before planning.",
                 );
             }
-            if let Some(plan) = &self.insights.plan {
-                self.plan_details(ui, data, plan, actions);
+            match &self.insights.plan {
+                Some(Ok(preview))=>self.plan_details(ui,data,preview,actions),
+                Some(Err(e))=>{ui.colored_label(th.warn,format!("Plan unavailable. {e}"));},
+                None=>{}
             }
         });
     }
 
-    fn plan_details(&self, ui: &mut Ui, data: &Data, plan: &Proposal, actions: &mut Vec<Action>) {
+    fn plan_details(
+        &self,
+        ui: &mut Ui,
+        data: &Data,
+        preview: &PlanPreview,
+        actions: &mut Vec<Action>,
+    ) {
+        let plan = &preview.proposal;
         let th = t();
         let fraction = (plan.estimated_bytes as f64 / plan.requested_bytes as f64).min(1.0) as f32;
         ui.add(
@@ -195,6 +256,16 @@ impl RillApp {
                 actions.push(Action::ReviewPlan);
             }
         });
+        if let Some(active) = &preview.processes {
+            ui.label(format!(
+                "{} folders with running programs · {} processes could not be inspected",
+                active.running_in_candidates.len(),
+                active.uninspected_processes
+            ));
+        }
+        if self.insights.verify_links {
+            ui.label("This plan excludes external hard links. Clean up shows the original scan estimates.");
+        }
         if plan.shared_selection_bytes > 0 {
             ui.label(format!(
                 "{} shared across selected links excluded from goal.",
@@ -204,7 +275,7 @@ impl RillApp {
         for id in plan.entries.iter().take(5) {
             let c = &data.reclaim.candidates[data.candidate_of[id]];
             ui.horizontal(|ui| {
-                ui.colored_label(th.accent, style::bytes(c.exclusive_bytes));
+                ui.colored_label(th.accent, style::bytes(preview.amounts[id]));
                 ui.label(c.label);
                 ui.add(
                     egui::Label::new(RichText::new(c.path.display().to_string()).color(th.dim))
@@ -372,5 +443,137 @@ impl RillApp {
                 }
             });
         }
+    }
+}
+
+#[derive(Default)]
+struct Duplicates {
+    finding: Option<mpsc::Receiver<Vec<Vec<usize>>>>,
+    groups: Option<Vec<Vec<usize>>>,
+    group: usize,
+    other: usize,
+    reading: Option<mpsc::Receiver<std::io::Result<rilldisk_core::comparison::Comparison>>>,
+    message: Option<String>,
+}
+
+impl Duplicates {
+    fn show(&mut self, ui: &mut Ui, data: &Data) {
+        let th = t();
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Possible duplicates").font(style::semibold(17.0)));
+                if self.groups.is_none()
+                    && self.finding.is_none()
+                    && w::button(ui, Kind::Soft, None, "Find matching names and sizes").clicked()
+                {
+                    let snapshot = data.snapshot.clone();
+                    let ctx = ui.ctx().clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.finding = Some(rx);
+                    self.message = None;
+                    std::thread::spawn(move || {
+                        let _ = tx.send(insights::possible_duplicates(&snapshot, 10 << 20));
+                        ctx.request_repaint();
+                    });
+                }
+                if let Some(rx) = &self.finding {
+                    match rx.try_recv() {
+                        Ok(groups) => {
+                            self.finding = None;
+                            self.groups = Some(groups);
+                            self.other = 1;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.finding = None;
+                            self.message = Some("Search interrupted.".into());
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            ui.spinner();
+                        }
+                    }
+                }
+            });
+            let Some(groups) = &self.groups else {
+                ui.colored_label(
+                    th.dim,
+                    self.message
+                        .as_deref()
+                        .unwrap_or("Files of at least 10 MB. Finding matches uses metadata only."),
+                );
+                return;
+            };
+            if groups.is_empty() {
+                ui.label("No matching files of at least 10 MB in the scanned entries.");
+                return;
+            }
+            let snapshot = &data.snapshot;
+            ui.add_enabled_ui(self.reading.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Group");
+                    let mut group = self.group + 1;
+                    if ui
+                        .add(egui::DragValue::new(&mut group).range(1..=groups.len()))
+                        .changed()
+                    {
+                        self.group = group - 1;
+                        self.other = 1;
+                        self.message = None;
+                    }
+                    ui.label(format!("of {}  ·  compare file 1 with", groups.len()));
+                    let mut other = self.other + 1;
+                    let count = groups[self.group].len();
+                    if ui
+                        .add(egui::DragValue::new(&mut other).range(2..=count))
+                        .changed()
+                    {
+                        self.other = other - 1;
+                        self.message = None;
+                    }
+                    ui.label(format!("of {count}"));
+                });
+            });
+            let ids = &groups[self.group];
+            let left = snapshot.path(ids[0]);
+            let right = snapshot.path(ids[self.other]);
+            ui.label(left.display().to_string());
+            ui.label(right.display().to_string());
+            if let Some(rx) = &self.reading {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.reading = None;
+                        self.message = Some(match result {
+                            Ok(v) if v.same_file => "Both paths refer to one file.".into(),
+                            Ok(v) if v.equal_contents => {
+                                "Primary contents match. Permissions and other streams may differ."
+                                    .into()
+                            }
+                            Ok(_) => "The files differ.".into(),
+                            Err(e) => format!("Comparison failed. {e}"),
+                        });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.reading = None;
+                        self.message = Some("Comparison interrupted.".into());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ui.spinner();
+                    }
+                }
+            } else if w::button(ui, Kind::Soft, None, "Read and compare these two files").clicked()
+            {
+                let ctx = ui.ctx().clone();
+                let (tx, rx) = mpsc::channel();
+                self.reading = Some(rx);
+                self.message = None;
+                std::thread::spawn(move || {
+                    let _ = tx.send(rilldisk_core::comparison::verify_pair(&left, &right));
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(msg) = &self.message {
+                ui.label(msg);
+            }
+        });
     }
 }

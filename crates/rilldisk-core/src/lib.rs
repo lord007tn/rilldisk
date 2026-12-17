@@ -64,6 +64,7 @@ mod live;
 mod platform;
 pub mod protect;
 mod reclaim;
+pub mod recovery;
 pub mod search;
 mod stats;
 

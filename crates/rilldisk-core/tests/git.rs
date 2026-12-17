@@ -507,3 +507,76 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     assert!(matches!(outcome("manual"), Outcome::Removed { .. }));
     assert_eq!(reached.len(), 2, "{reached:?}");
 }
+
+#[test]
+fn detached_workspace_roundtrip_preserves_staging_ignored_and_untracked_files() {
+    if !have_git() {
+        return;
+    }
+    use rilldisk_core::recovery::copy_workspace;
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let wt = root.join("wt/detached");
+    git(
+        &root.join("repo"),
+        &["worktree", "lock", wt.to_str().unwrap()],
+    );
+    fs::write(wt.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(wt.join("ignored.txt"), "private").unwrap();
+    fs::write(wt.join("README.md"), "staged\n").unwrap();
+    git(&wt, &["add", "README.md"]);
+    fs::write(wt.join("README.md"), "unstaged\n").unwrap();
+    fs::write(wt.join("local.txt"), "notes").unwrap();
+    let index = root.join("repo/.git/worktrees/detached/index");
+    let original = fs::read(&index).unwrap();
+    let checkpoint = root.join("safe");
+    let restored = root.join("restored");
+    assert!(copy_workspace(&wt, &wt.join("inside"), u64::MAX, None).is_err());
+    assert!(copy_workspace(&wt, &checkpoint, 1, None).is_err());
+    assert!(!checkpoint.exists());
+    let receipt = copy_workspace(&wt, &checkpoint, 10 << 20, None).unwrap();
+    assert_eq!(original, fs::read(index).unwrap());
+    assert!(copy_workspace(&checkpoint, &restored, 10 << 20, Some("wrong")).is_err());
+    assert!(!restored.exists());
+    let round = copy_workspace(&checkpoint, &restored, 10 << 20, Some(&receipt.sha256)).unwrap();
+    assert!(round.restored);
+    assert!(
+        rilldisk_core::recovery::verify_rehearsal(
+            &wt,
+            &checkpoint,
+            &restored,
+            &receipt.sha256,
+            10 << 20
+        )
+        .is_err()
+    );
+    assert_eq!(round.sha256, receipt.sha256);
+    assert_eq!(original, fs::read(restored.join(".git/index")).unwrap());
+    for path in ["README.md", "ignored.txt", "local.txt", ".gitignore"] {
+        assert_eq!(
+            fs::read(wt.join(path)).unwrap(),
+            fs::read(restored.join(path)).unwrap()
+        );
+    }
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(&restored)
+        .args(["show", ":README.md"])
+        .output()
+        .unwrap();
+    assert_eq!(staged.stdout, b"staged\n");
+    assert!(copy_workspace(&wt, &restored, 10 << 20, None).is_err());
+    fs::write(checkpoint.join("local.txt"), "tampered").unwrap();
+    assert!(
+        copy_workspace(
+            &checkpoint,
+            &root.join("bad"),
+            10 << 20,
+            Some(&receipt.sha256)
+        )
+        .is_err()
+    );
+    assert!(!root.join("bad").exists());
+}

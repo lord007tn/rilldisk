@@ -15,6 +15,7 @@ leave behind, with a CLI and an MCP server built on the same engine.
 
 [Download](https://github.com/lord007tn/rilldisk/releases/latest) ·
 [Plan a cleanup](#plan-and-compare) ·
+[Recovery](docs/workspace-recovery.md) · [العربية](docs/guide-ar.md) ·
 [Git worktrees](#git-worktrees) ·
 [Clean up safely](#clean-up-safely) ·
 [AI assistants](#ai-assistants-mcp) ·
@@ -231,7 +232,11 @@ you decide. See [docs/MCP.md](docs/MCP.md).
 ## Plan and compare
 
 After scanning, open **Plan & compare**. Enter the additional space you want to
-recover and the minimum idle time. Build a plan, review the folders in Clean up,
+recover and the minimum idle time. Choose **Caches only** to leave build outputs
+and installed dependencies alone. **Verify hard links** and the Windows
+**Check running programs** option add local checks to the preview. These
+checks can take longer. Clean up still shows the original scan estimates.
+Build a plan, review the folders in Clean up,
 then confirm or cancel. Nothing is removed by building a plan. Partial scans
 cannot produce one. **Remember this scan** keeps a summary in memory for
 comparison with later scans of the same folder until you forget it or quit.
@@ -266,7 +271,7 @@ on a failed check. On Windows, `plan --check-processes` also excludes folders
 and whole worktrees with running executables inside them. Use
 `workspaces --check-processes` for the affected entry IDs and count of
 uninspected processes. Programs installed elsewhere can still use the files.
-These checks apply to the requested CLI report only.
+Each check applies to that preview only. Protected paths remain in force.
 
 Search also works in the app. Combine plain text with `folder:Downloads`,
 `modified:<7d`, `size:>100MB` and `type:pdf`. The groups `type:video`,
@@ -282,6 +287,41 @@ alternate streams or permissions. [Scope and limits](docs/proposals/storage-insi
 ```powershell
 rilldisk verify-pair D:\first\archive.zip D:\second\archive.zip --read-contents
 ```
+
+In the desktop, **Possible duplicates** searches file names and sizes from
+10 MB up. Choose a group and a second file, review both paths, then choose
+**Read and compare these two files** to permit the same two-file check.
+
+## Keep a project history
+
+Create a private folder outside the project for one scan root. The first run
+saves a baseline. Later runs compare against up to 30 prior summaries by
+default, with a maximum of 64. The comparison window does not delete older
+files. Keep the combined input under 16 MiB. A new budget replaces the one
+used for future reports. Exit code 4 indicates an overrun when requested.
+
+```powershell
+rilldisk history D:\code --store E:\private\code-history --budget 100GB
+rilldisk history D:\code --store E:\private\code-history --window 7 --fail-over-budget
+```
+
+## Keep active work and inspect virtual disks
+
+For `workspaces` or `plan`, pass `--owners active.json` to declare active roots.
+Use an array such as `[{"client":"editor","workspace":"D:/code/project"}]`.
+Supply the canonical paths from the scan. Matching owners keep folders out
+of the preview. This explicit export cannot establish inactivity. It does
+not read editor databases or change the separate cleanup command.
+
+For trusted, idle Git workspaces, follow the [checkpoint, restore and
+hibernation guide](docs/workspace-recovery.md). The copies include sensitive
+ignored files and repository history. Hibernation defaults to a preview.
+
+`rilldisk virtual-disks D:\` reports up to 500 images by logical size, their
+host allocation and possible Docker or WSL locations. Guest usage and mount
+state stay unknown. Supply `--docker-usage usage.jsonl` for a separate
+UTF-8 export from `docker system df --format json`. The app never starts
+Docker or WSL, mounts images or sums engine totals into host usage.
 
 ## CLI
 
@@ -299,7 +339,10 @@ must be new; existing files are never overwritten.
 
 * **Read:** file and folder names, sizes, dates and attributes. The scanner never opens
   file contents. CLI `compare` reads the supplied baselines. `verify-pair`
-  reads only the two explicitly chosen files with `--read-contents`.
+  and the desktop pair comparison read only the two explicitly chosen files
+  after consent. The separate checkpoint, restore and hibernation commands
+  require `--read-contents` to inspect the selected workspace and Git data.
+  History reads saved summaries. Owner and Docker exports are opt-in.
   On Windows `--check-processes` queries executable locations locally.
   The Git check runs your `git`, which reads repository
   metadata and compares working files as `git status` always does.

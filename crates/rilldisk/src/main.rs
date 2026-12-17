@@ -24,6 +24,7 @@ use std::{
 mod cleanup;
 mod mcp;
 mod setup;
+mod storage;
 mod update;
 
 const BASELINE_LIMIT: usize = 16 * 1024 * 1024;
@@ -92,6 +93,69 @@ impl From<BackendArg> for Backend {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview idle ignored build output after verifying a checkpoint and a test restoration.
+    Hibernate {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        restored: PathBuf,
+        #[arg(long)]
+        receipt: String,
+        #[arg(long, required = true)]
+        read_contents: bool,
+        #[arg(long, default_value="10GiB", value_parser=parse_size)]
+        max_size: u64,
+        #[arg(long, default_value_t = 14)]
+        idle_days: u64,
+        /// Review interactively before moving eligible folders to Trash. No permanent mode.
+        #[arg(long)]
+        move_to_trash: bool,
+    },
+    /// Append a private scan summary and evaluate this project's saved logical budget.
+    History {
+        #[command(flatten)]
+        args: ScanArgs,
+        /// Existing private directory for one root. No automatic deletion.
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long, value_parser=parse_size)]
+        budget: Option<u64>,
+        /// Compare up to this many previous summaries.
+        #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u8).range(1..=64))]
+        window: u8,
+        /// Return code 4 on a budget overrun.
+        #[arg(long)]
+        fail_over_budget: bool,
+    },
+    /// List up to 500 largest virtual disk images, optionally alongside Docker's own JSON lines.
+    VirtualDisks {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        docker_usage: Option<PathBuf>,
+    },
+    /// Create a detached copy of a trusted Git workspace, including ignored files and local Git objects.
+    Checkpoint {
+        source: PathBuf,
+        destination: PathBuf,
+        #[arg(long, required = true)]
+        read_contents: bool,
+        #[arg(long, default_value = "10GiB", value_parser = parse_size)]
+        max_size: u64,
+    },
+    /// Restore a trusted checkpoint into a new directory using its original SHA-256 receipt.
+    Restore {
+        source: PathBuf,
+        destination: PathBuf,
+        #[arg(long)]
+        receipt: String,
+        #[arg(long, required = true)]
+        read_contents: bool,
+        #[arg(long, default_value = "10GiB", value_parser = parse_size)]
+        max_size: u64,
+    },
     /// Save a private JSON summary of this root and its immediate folders.
     Baseline {
         #[command(flatten)]
@@ -125,6 +189,9 @@ enum Command {
         /// Exclude candidates containing running programs and their subfolders (Windows).
         #[arg(long)]
         check_processes: bool,
+        /// JSON list of workspace roots declared active by editors or agents.
+        #[arg(long)]
+        owners: Option<PathBuf>,
     },
     /// List worktrees and the generated folders inside each. Never removes anything.
     Workspaces {
@@ -135,6 +202,9 @@ enum Command {
         /// Identify worktrees containing running programs (Windows).
         #[arg(long)]
         check_processes: bool,
+        /// JSON list of workspace roots declared active by editors or agents.
+        #[arg(long)]
+        owners: Option<PathBuf>,
     },
     /// Search by name and filters such as type:vm, size:>1GB and modified:<7d.
     Search {
@@ -335,6 +405,139 @@ enum ReportFormat {
 async fn main() -> Result<ExitCode> {
     use rilldisk_core::insights::{self, Baseline};
     match Cli::parse().command {
+        Command::Checkpoint {
+            source,
+            destination,
+            max_size,
+            read_contents,
+        } => {
+            anyhow::ensure!(read_contents, "Explicit content consent required");
+            let result =
+                rilldisk_core::recovery::copy_workspace(&source, &destination, max_size, None)?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Restore {
+            source,
+            destination,
+            max_size,
+            read_contents,
+            receipt,
+        } => {
+            anyhow::ensure!(read_contents, "Explicit content consent required");
+            let result = rilldisk_core::recovery::copy_workspace(
+                &source,
+                &destination,
+                max_size,
+                Some(&receipt),
+            )?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::History {
+            args,
+            store,
+            budget,
+            window,
+            fail_over_budget,
+        } => {
+            let mut exceeded = false;
+            let code = run(args, Hint::Stderr, |w, s| {
+                let (report, over) = storage::record(s, &store, budget, window as usize)?;
+                exceeded = over;
+                writeln!(w, "{report}")?;
+                Ok(())
+            })
+            .await?;
+            Ok(if exceeded && fail_over_budget {
+                ExitCode::from(4)
+            } else {
+                code
+            })
+        }
+        Command::VirtualDisks { args, docker_usage } => {
+            run(args, Hint::Stderr, |w, s| {
+                writeln!(w, "{}", storage::disks(s, docker_usage.as_deref())?)?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Hibernate {
+            args,
+            checkpoint,
+            restored,
+            receipt,
+            read_contents,
+            max_size,
+            idle_days,
+            move_to_trash,
+        } => {
+            use rilldisk_core::{
+                cleanup::Guard,
+                recovery::{ignored_build, verify_rehearsal},
+            };
+            anyhow::ensure!(
+                read_contents && args.output.is_none() && !args.cross_filesystems,
+                "Use --read-contents with local, terminal output"
+            );
+            let mut code = 0;
+            let scan_code = run(args, Hint::Off, |writer, snapshot| {
+                anyhow::ensure!(
+                    snapshot.summary.complete,
+                    "Hibernation requires a complete scan"
+                );
+                let root = &snapshot.summary.root;
+                let check = || verify_rehearsal(root, &checkpoint, &restored, &receipt, max_size);
+                check()?;
+                let mut guard = Guard::system();
+                let mut report = insight_report(snapshot)?;
+                #[cfg(windows)]
+                rilldisk_core::activity::check(&mut report, Some(&mut guard))?;
+                guard.protect_tree(&root.join(".git"), "Git administration data");
+                let plan = insights::propose(snapshot, &report, u64::MAX, idle_days, &guard);
+                let ids: std::collections::HashSet<_> = plan.entries.into_iter().collect();
+                report.retain(|c| ids.contains(&c.entry_id) && ignored_build(root, c));
+                report.capture_cleanup_identities();
+                if move_to_trash {
+                    let options = cleanup::Options {
+                        permanent: false,
+                        yes: false,
+                        json: false,
+                        protected: Default::default(),
+                    };
+                    code = cleanup::run(writer, snapshot, &report, options, || {
+                        check()?;
+                        anyhow::ensure!(
+                            report.candidates.iter().all(|c| ignored_build(root, c)),
+                            "Git eligibility changed. Stopping."
+                        );
+                        #[cfg(windows)]
+                        {
+                            let active = rilldisk_core::activity::check(&mut report.clone(), None)?;
+                            anyhow::ensure!(
+                                active.running_in_candidates.is_empty(),
+                                "A program is running in the selection. Stopping."
+                            );
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    let preview = serde_json::json!({
+                        "preview": true,
+                        "verified_restore": true,
+                        "build_folders": report.candidates
+                    });
+                    writeln!(writer, "{preview}")?;
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(if code == 0 {
+                scan_code
+            } else {
+                ExitCode::from(code)
+            })
+        }
         Command::Baseline { args } => {
             run(args, Hint::Stderr, |w, s| {
                 let baseline = Baseline::capture(s).map_err(anyhow::Error::msg)?;
@@ -440,6 +643,7 @@ async fn main() -> Result<ExitCode> {
             idle_days,
             verify_links,
             check_processes,
+            owners,
         } => {
             run(args, Hint::Stderr, |w, s| {
                 let mut guard = rilldisk_core::cleanup::Guard::system();
@@ -447,6 +651,7 @@ async fn main() -> Result<ExitCode> {
                 let activity = check_processes
                     .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
                     .transpose()?;
+                let declared = storage::owners(owners.as_deref(), &mut report, Some(&mut guard))?;
                 let (report, check) = if verify_links {
                     let (report, check) = insights::check_plan_links(s, report, idle_days, &guard)?;
                     (report, Some(check))
@@ -463,6 +668,7 @@ async fn main() -> Result<ExitCode> {
                     serde_json::json!({
                     "proposal":plan,
                     "link_check":check,
+                    "declared_owners":declared,
                     "process_check": activity,
                     "items":selected,
                     "notice":report.notice
@@ -476,6 +682,7 @@ async fn main() -> Result<ExitCode> {
             args,
             git,
             check_processes,
+            owners,
         } => {
             run(args, Hint::Stderr, |w, s| {
                 let mut report = insight_report(s)?;
@@ -485,6 +692,7 @@ async fn main() -> Result<ExitCode> {
                 let activity = check_processes
                     .then(|| rilldisk_core::activity::check(&mut report, None))
                     .transpose()?;
+                let declared = storage::owners(owners.as_deref(), &mut report, None)?;
                 writeln!(
                     w,
                     "{}",
@@ -492,6 +700,7 @@ async fn main() -> Result<ExitCode> {
                     "complete":report.scan_complete,
                     "protected_excluded":report.protected_excluded,
                     "ownership_checked":false,
+                    "declared_owners":declared,
                     "process_check":activity,
                     "workspaces":insights::workspaces(&report)
                     })
@@ -646,6 +855,7 @@ async fn main() -> Result<ExitCode> {
                         json: matches!(format, ReportFormat::Json),
                         protected: extra.clone(),
                     },
+                    || Ok(()),
                 )?));
                 Ok(())
             })

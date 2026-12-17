@@ -626,7 +626,7 @@ pub fn parse_status(output: &str) -> GitState {
 }
 
 /// Run one read-only Git command in `dir` and return its standard output.
-fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     // Lossy: a file name that is not UTF-8 must not empty the whole output.
     run_bytes(dir, args, None).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
@@ -648,6 +648,11 @@ fn run_bytes(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8
         .arg(&dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         // Inspect the folder itself, whatever the parent process points Git at.

@@ -41,6 +41,19 @@ pub fn check(report: &mut ReclaimReport, mut guard: Option<&mut Guard>) -> io::R
     }
     let mut missed = 0;
     let mut folders = HashSet::new();
+    // The scanner canonicalizes the root. Process images can use a short
+    // path, a drive alias or a junction, notably in a runner's temp folder.
+    let mut record = |path: PathBuf| {
+        let resolved = path.canonicalize().ok().map(crate::simplify);
+        for spelling in [Some(path), resolved].into_iter().flatten() {
+            for dir in spelling.ancestors().skip(1) {
+                if !folders.insert(dir.to_string_lossy().to_lowercase()) {
+                    break;
+                }
+            }
+        }
+    };
+    record(crate::simplify(std::env::current_exe()?));
     let mut buffer = vec![0u16; 32768];
     for pid in pids.into_iter().filter(|&id| id != 0) {
         // SAFETY: no inherited handles. Query only a successfully opened process,
@@ -61,11 +74,7 @@ pub fn check(report: &mut ReclaimReport, mut guard: Option<&mut Guard>) -> io::R
             continue;
         }
         let path = crate::simplify(PathBuf::from(OsString::from_wide(&buffer[..len as usize])));
-        for dir in path.ancestors().skip(1) {
-            if !folders.insert(dir.to_string_lossy().to_lowercase()) {
-                break;
-            }
-        }
+        record(path);
     }
     let mut running = Vec::new();
     for c in &mut report.candidates {

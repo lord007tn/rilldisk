@@ -33,6 +33,8 @@ import tarfile
 import time
 import zipfile
 
+import windows_signing
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 BINARIES = ("rilldisk", "rilldisk-desktop")
 SOURCE = "https://github.com/lord007tn/rilldisk"
@@ -223,8 +225,8 @@ From PowerShell in this directory:
 .\\rilldisk.exe mcp --root 'C:\\Users\\YourName'
 ```
 
-Windows SmartScreen may warn because these builds are not code-signed yet:
-choose "More info", then "Run anyway".
+Check the release checksums before running. For a signed build, verify
+the publisher and signature in the executable's Properties dialog.
 {common_tail}"""
     if "apple" in target:
         arch = "Apple silicon (arm64)" if target.startswith("aarch64") else "Intel (x86_64)"
@@ -326,6 +328,10 @@ def package(args):
             sys.exit(f"missing {src}; build with `cargo build --release --locked --target {target}`")
         shutil.copyfile(src, stage / name)
         os.chmod(stage / name, 0o755)
+        if "windows" in target:
+            windows_signing.sign(stage / name, args)
+        elif args.sign_thumbprint or args.timestamp_url:
+            sys.exit("Authenticode signing requires a Windows target")
     for name in ("LICENSE", "README.md"):
         shutil.copyfile(REPO / name, stage / name)
     (stage / "START-HERE.md").write_text(start_here(version, target, args.commit), encoding="utf-8")
@@ -443,6 +449,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("package", help="stage and archive one target")
     p.add_argument("--target", required=True)
+    windows_signing.options(p)
     p.add_argument("--bin-dir", help="default: target/<target>/release")
     f = sub.add_parser("finalize", help="write SHA256SUMS, BUILD-MANIFEST.json and latest.yml")
     for s in (p, f):

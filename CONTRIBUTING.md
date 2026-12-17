@@ -73,3 +73,22 @@ substantial change. Each release publishes its archives, `SHA256SUMS`,
 manually on a branch for a dry run that builds and packages every target without
 publishing. Network code belongs only in `crates/rilldisk-update`, and MCP must
 not gain update tools.
+
+## Windows distribution checks
+
+Optional Authenticode signing runs on Windows staging copies before the
+archive and MSI hashes are recorded. Provide `--sign-thumbprint` and
+`--timestamp-url` to both `package_release.py package` and
+`package_installers.py msi`. Use the publisher's Current User signing
+certificate and its RFC 3161 service. Use `--signtool` for the path to the
+Windows SDK SignTool. Inspect the chosen certificate and timestamp service
+before signing. A failed signing, verification or timestamp step stops the
+command. The default workflow remains unsigned.
+
+After finalizing a stable release locally, run
+`py -3.14 scripts/scoop_manifest.py dist rilldisk.json` with a new output
+path. It checks the archive and executable hashes against the trusted
+build manifest. Review the generated candidate and test it in an isolated
+account against published release artifacts before submitting to a bucket.
+The generator never submits or installs a package.
+`py -3.14 scripts/test_windows_distribution.py` runs offline fixture tests.

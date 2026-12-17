@@ -145,3 +145,17 @@ after the scan), files Git ignores, and a program still working in a worktree.
 * Elevation, scheduled or automatic cleanup, cleanup rules or policies, and
   restoring from the Trash inside RillDisk.
 * Secure erase.
+
+## Hibernating verified build output
+
+The CLI hibernate command is a restricted caller of the existing cleanup flow.
+It defaults to preview. Require a matching detached checkpoint and a separate
+test restoration outside the source, a complete scan, an unlocked worktree
+and the caller's explicit consent to re-read all three. Only idle, ignored
+build output with no tracked files can qualify. Never select a checkout,
+dependency folder, cache or Git administration directory. Require both the
+move-to-trash flag and interactive terminal confirmation. No unattended or
+permanent mode. Recheck receipts and Git eligibility after the prompt.
+Keep the original checkout, checkpoint and test restoration. The user must
+stop active work first. Neither the checks nor a receipt prevent concurrent
+writes. On the same volume, the recovery copies can use more than is saved.
