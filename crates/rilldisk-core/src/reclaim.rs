@@ -172,8 +172,7 @@ pub struct ReclaimReport {
 
 const NOTICE: &str = "Metadata-only suggestions. RillDisk never deletes anything on its own. Verify each path, \
 prefer the suggested tool command, and treat 'review' candidates as possibly unique work. \
-Freed-space figures count hard links found within this scan; scan the whole drive for the \
-most accurate numbers.";
+Recovery estimates exclude observed shared files. Links outside the scan and items in Trash may retain space.";
 
 struct Rule {
     category: Category,

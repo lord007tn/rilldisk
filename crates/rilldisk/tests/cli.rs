@@ -137,6 +137,8 @@ fn reclaim_delete_removes_safe_candidates_and_keeps_review_items() {
     assert_eq!(report["mode"], "permanent");
     assert_eq!(report["removed"], 2);
     assert_eq!(report["failed"], 0);
+    assert!(report["available_before_bytes"].is_u64());
+    assert!(report["available_after_bytes"].is_u64());
     assert!(report["freed_bytes"].as_u64().unwrap() >= 60_000);
     assert!(
         report["items"]
@@ -245,4 +247,53 @@ fn protected_paths_are_neither_listed_nor_deleted() {
     let relative = run(&["--protect", "relative/dir"]);
     assert!(!relative.status.success());
     assert!(String::from_utf8_lossy(&relative.stderr).contains("not an absolute path"));
+}
+
+#[test]
+fn storage_insights_round_trip_with_synthetic_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let baseline = temp.path().join("before.json");
+    let project = root.join("project");
+    fs::create_dir_all(project.join("target")).unwrap();
+    fs::write(project.join("Cargo.toml"), b"[package]").unwrap();
+    fs::write(project.join("target/build"), vec![3; 65536]).unwrap();
+    let run = |cmd: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rilldisk"))
+            .arg(cmd)
+            .arg(&root)
+            .args(args)
+            .env("LOCALAPPDATA", temp.path())
+            .env("XDG_STATE_HOME", temp.path())
+            .env("HOME", temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let before = run("baseline", &[]);
+    fs::write(&baseline, serde_json::to_vec(&before).unwrap()).unwrap();
+    fs::write(project.join("disk.vhdx"), vec![0; 16384]).unwrap();
+    fs::write(root.join("disk.vhdx"), vec![1; 16384]).unwrap();
+    let change = run(
+        "compare",
+        &["--baseline", baseline.to_str().unwrap(), "--budget", "32KB"],
+    );
+    assert_eq!(change["logical_change_bytes"], 32768);
+    assert_eq!(change["folders"][0]["name"], "project");
+    assert_eq!(change["over_budget_bytes"], 65545);
+    assert!(change["linear_days_to_budget"].is_null());
+    let matches = run("matches", &["--min-size", "1KB"]);
+    assert_eq!(matches["content_verified"], false);
+    assert_eq!(matches["groups"][0].as_array().unwrap().len(), 2);
+    let search = run("search", &["type:vm size:>1KB folder:project"]);
+    assert_eq!(search["total"], 1);
+    let plan = run("plan", &["--recover", "1MB", "--idle-days", "0"]);
+    assert_eq!(plan["items"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["items"][0]["category"], "build_output");
+    assert!(project.join("target/build").exists());
 }

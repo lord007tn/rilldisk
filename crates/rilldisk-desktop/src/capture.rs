@@ -93,6 +93,8 @@ pub enum Step {
     Pick(Category, usize),
     Settings(bool),
     /// Clean up: "Select all safe".
+    BuildPlan,
+    ReviewPlan,
     SelectSafe,
     /// Clean up: open the confirmation dialog for the ticked folders.
     Confirm(CleanupMode),
@@ -432,6 +434,16 @@ impl Tour {
                 Wait(10),
                 Shot("cleanup-view-safe"),
                 Record(true),
+                Tab(View::Insights),
+                Wait(18),
+                BuildPlan,
+                Wait(30),
+                Shot("storage-plan"),
+                ReviewPlan,
+                Wait(20),
+                Shot("storage-selection"),
+                ClearPicks,
+                Tab(View::Cleanup),
                 Caption("Safe to delete: folders that tools rebuild or re-download"),
                 Wait(120),
                 Caption("Select all safe ticks every one of them"),
@@ -1047,6 +1059,8 @@ pub fn advance(app: &mut RillApp, ctx: &egui::Context) {
             }
         }
         Step::Tab(tab) => app.tab = tab,
+        Step::BuildPlan => app.build_plan(ctx),
+        Step::ReviewPlan => app.review_plan(),
         Step::Highlight(on) => app.highlight = on,
         Step::Search(text) => {
             app.search = text.into();

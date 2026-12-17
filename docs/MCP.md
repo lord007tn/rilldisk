@@ -83,7 +83,7 @@ Exactly which files are written, the backups, consent and what is never done:
    `review`), `agent` (for worktrees an AI tool created: `Claude Code`, `Codex`,
    `T3 Code`, `Cursor`, `Conductor`; absent otherwise), `reason`, `idle_days`,
    `file_count`, `exclusive_bytes` (on-disk
-   space removing it frees at least), `shared_bytes` (hard-linked elsewhere),
+   estimate excluding observed shared files), `shared_bytes` (hard-linked elsewhere),
    `nested_in` and a
    `suggested_action` for the user to run. Totals count outermost candidates only.
    `idle_days` counts from the newest file inside, not folder times. Candidates
@@ -91,7 +91,17 @@ Exactly which files are written, the backups, consent and what is never done:
    left out and counted in `protected_excluded`; `protected_paths_error` is set
    when that file exists but cannot be read. The server never runs Git, so
    worktree verdicts and next steps are only in the CLI (`--git`) and desktop.
-6. Call `file_types` for space per extension.
+6. Call `file_types` for space per extension. Use `workspace_inventory` to
+   see generated folders separately from the checkout. Agent names are hints.
+   To simulate a plan, pass `scan_id` and `recover_bytes` to `simulate_cleanup`.
+   The optional `idle_days` defaults to 14. No plan is proposed for partial scans.
+   The additional shared allocation is conditional and excluded from the goal.
+   To compare consecutive complete scans of the same root, pass the second
+   ID to `compare_scans`. Only the previous top-level summary is retained.
+   These three tools support `offset` and `limit` as in step 4. No Git, file
+   import or cleanup commands are exposed. The reclaim total is now named
+   `estimated_exclusive_bytes_all_candidates` instead of
+   `frees_at_least_bytes_all_candidates` because external links may exist.
 7. Call `cancel_scan` to request cooperative cancellation. Poll until it stops.
 
 Entries (schema version 2) carry `name`, full `path`, `parent_id`, `kind`,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+mod insights;
 pub(crate) mod nav;
 mod scope;
 mod settings_page;
@@ -36,6 +37,7 @@ pub enum Tab {
     Overview,
     Explore,
     Cleanup,
+    Insights,
     Largest,
     Types,
     Issues,
@@ -146,6 +148,7 @@ enum Action {
     Up,
     Copy(String, &'static str),
     Tab(Tab),
+    ReviewPlan,
     Scan(String),
     ScanThen(String, Tab, Option<Category>),
     Pick(usize),
@@ -213,6 +216,7 @@ pub struct RillApp {
     pub cleanup_view: CleanupView,
     pub category_filter: Option<Category>,
     pub picked: HashSet<usize>,
+    insights: insights::Panel,
     pub highlight: bool,
     /// Message, time shown, and whether it confirms something that worked.
     toast: Option<(String, f64, bool)>,
@@ -374,6 +378,7 @@ impl RillApp {
             cleanup_view: CleanupView::Safe,
             category_filter: None,
             picked: HashSet::new(),
+            insights: insights::Panel::default(),
             highlight: false,
             toast: None,
             dark,
@@ -600,7 +605,9 @@ impl RillApp {
         self.reveal = None;
         self.zoom = 0;
         self.generation += 1;
+        self.insights.reset_scan();
         self.search_results = None;
+        self.search_rx = None;
         self.picked.clear();
         // Freeing millions of names takes long enough to drop frames.
         retire(self.data.replace(Arc::new(data)));
@@ -751,11 +758,8 @@ impl RillApp {
         let snapshot = data.snapshot.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut hits: Vec<usize> = (1..snapshot.entries.len())
-                .filter(|&id| snapshot.name(id).to_lowercase().contains(&query))
-                .collect();
-            hits.sort_by_key(|&id| std::cmp::Reverse(snapshot.entries[id].logical_bytes));
-            hits.truncate(1000);
+            let filter = rilldisk_core::search::Filter::parse(&query, now_ms());
+            let (_, hits) = filter.largest(&snapshot, 1000);
             let _ = tx.send((query, hits));
         });
         self.search_rx = Some(rx);
@@ -810,6 +814,7 @@ impl RillApp {
                     self.toast = Some((format!("Copied {what}"), ctx.input(|i| i.time), true));
                 }
                 Action::Tab(tab) => self.tab = tab,
+                Action::ReviewPlan => self.review_plan(),
                 Action::Scan(_) | Action::ScanThen(..) | Action::Open(_)
                     if self.installing.is_some() => {}
                 Action::Scan(_) | Action::ScanThen(..) if self.running.is_some() => {}
@@ -1247,7 +1252,8 @@ impl RillApp {
                 ) {
                     actions.push(Action::Metric(allocated));
                 }
-                let search = w::search_field(ui, &mut self.search, "Find files   Ctrl+F", 230.0);
+                let search = w::search_field(ui, &mut self.search, "Find files   Ctrl+F", 230.0)
+                    .on_hover_text("Combine filters like type:video size:>1GB folder:Downloads modified:<90d. Try type:vm or type:model.");
                 if search.changed() {
                     self.search_edited = Some(ui.input(|i| i.time));
                 }
@@ -1374,6 +1380,7 @@ impl RillApp {
                 (!data.reclaim.candidates.is_empty())
                     .then(|| (style::bytes(frees_total(&data.reclaim)), th.accent)),
             ),
+            (Tab::Insights, "Plan & compare".to_string(), None),
             (Tab::Largest, "Largest files".to_string(), None),
             (Tab::Types, "File types".to_string(), None),
         ];
@@ -1466,6 +1473,7 @@ impl RillApp {
             Tab::Overview => actions.extend(self.overview(ui, &data)),
             Tab::Explore => actions.extend(self.explore(ui, &data)),
             Tab::Cleanup => actions.extend(self.cleanup(ui, &data)),
+            Tab::Insights => actions.extend(self.insights_panel(ui, &data)),
             Tab::Largest => actions.extend(self.largest(ui, &data)),
             Tab::Types => self.types(ui, &data),
             Tab::Issues => self.issues(ui, &data),
@@ -1864,8 +1872,8 @@ impl RillApp {
                     inner.left_top() + vec2(0.0, 60.0),
                     Align2::LEFT_TOP,
                     format!(
-                        "frees {} {} on disk if removed",
-                        floor_word(allocation_known(data.reclaim.candidates.iter())),
+                        "may release {} {} on disk if removed",
+                        estimate_word(allocation_known(data.reclaim.candidates.iter())),
                         style::bytes(freed)
                     ),
                     style::regular(12.0),
@@ -2696,8 +2704,10 @@ impl RillApp {
             pos2(big.right() + 12.0, big.bottom() - 8.0),
             Align2::LEFT_BOTTOM,
             match view {
-                CleanupView::Safe => format!("safe to free, {}", floor_word(known)),
-                CleanupView::Review => format!("to check first, {}", floor_word(known)),
+                CleanupView::Safe => {
+                    format!("in rebuildable files and caches, {}", estimate_word(known))
+                }
+                CleanupView::Review => format!("to check first, {}", estimate_word(known)),
             },
             style::regular(13.0),
             th.dim,
@@ -2946,7 +2956,11 @@ impl RillApp {
         p.text(
             pos2(rect.right() - 16.0, y),
             Align2::RIGHT_CENTER,
-            format!("frees {} {}", floor_sign(known), style::bytes(bytes)),
+            format!(
+                "may release {} {}",
+                estimate_sign(known),
+                style::bytes(bytes)
+            ),
             style::regular(12.5),
             th.dim,
         );
@@ -3197,8 +3211,8 @@ impl RillApp {
             pos2(inner.left(), inner.center().y + 10.0),
             Align2::LEFT_CENTER,
             format!(
-                "frees {} {} on disk",
-                floor_sign(allocation_known(chosen.iter().copied())),
+                "may release {} {} on disk",
+                estimate_sign(allocation_known(chosen.iter().copied())),
                 style::bytes(total)
             ),
             style::regular(12.5),
@@ -3216,9 +3230,9 @@ impl RillApp {
             .clicked()
         {
             let mut plan = format!(
-                "# RillDisk cleanup plan: {} folders, frees {} {} on disk\n# Review every line before running it.\n",
+                "# RillDisk cleanup plan: {} folders, may release {} {} on disk\n# Review every line before running it.\n",
                 chosen.len(),
-                floor_word(allocation_known(chosen.iter().copied())),
+                estimate_word(allocation_known(chosen.iter().copied())),
                 style::bytes(total)
             );
             for c in &chosen {
@@ -3920,24 +3934,28 @@ fn find_path(snapshot: &Snapshot, path: &str) -> Option<usize> {
 
 /// On-disk space removing a candidate frees: its files' allocated size, without
 /// files hard-linked elsewhere. Always physical, whichever size metric is shown;
-/// a floor only when every allocation is known ([`floor_word`]).
+/// links outside the scan may be missed.
 pub(crate) fn frees(candidate: &Candidate) -> u64 {
     candidate.exclusive_bytes
 }
 
-/// Every candidate's allocated size is known, so [`frees`] sums are a floor.
+/// Whether any size fell back to file length.
 pub(crate) fn allocation_known<'a>(mut candidates: impl Iterator<Item = &'a Candidate>) -> bool {
     candidates.all(|c| c.allocated_bytes.is_some())
 }
 
-/// "at least" for a known floor, "about" when some sizes fell back to file length.
-pub(crate) fn floor_word(known: bool) -> &'static str {
-    if known { "at least" } else { "about" }
+/// Missing allocation and external hard links both limit precision.
+pub(crate) fn estimate_word(known: bool) -> &'static str {
+    if known {
+        "about"
+    } else {
+        "roughly (size fallback)"
+    }
 }
 
-/// `≥` or `≈`, as [`floor_word`].
-pub(crate) fn floor_sign(known: bool) -> &'static str {
-    if known { "≥" } else { "≈" }
+/// Flag logical fallback in compact views.
+pub(crate) fn estimate_sign(known: bool) -> &'static str {
+    if known { "≈" } else { "≈*" }
 }
 
 /// Which half of Clean up is shown.

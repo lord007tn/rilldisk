@@ -125,10 +125,10 @@ impl RillApp {
                 ui.label(RichText::new(title).font(style::semibold(16.0)));
                 ui.label(
                     RichText::new(format!(
-                        "Under {} · {} in size · removing every one would free {} {} on disk (hard links counted). Neither figure means they are safe to remove.",
+                        "Under {} · {} in size · removing every one may release {} {} on disk (hard links counted). Neither figure means they are safe to remove.",
                         summary.root.display(),
                         style::bytes(size),
-                        super::floor_word(known),
+                        super::estimate_word(known),
                         style::bytes(freed)
                     ))
                     .font(style::regular(12.0))
@@ -153,7 +153,7 @@ impl RillApp {
                             Some(GitView::Ready(r)) => {
                                 let color = match r.verdict {
                                     Verdict::CleanIdle => th.good,
-                                    Verdict::UncommittedChanges | Verdict::CommitsOnlyHere => th.danger,
+                                    Verdict::IgnoredFiles | Verdict::UncommittedChanges | Verdict::CommitsOnlyHere => th.danger,
                                     Verdict::Locked => th.info,
                                     Verdict::Active | Verdict::Unknown => th.dim,
                                 };

@@ -1,5 +1,29 @@
 # Roadmap
 
+## Storage planning and history
+
+The first implementation connects a space goal to the existing reviewed
+cleanup flow. [Scope and privacy](docs/proposals/storage-insights.md)
+
+| Area | Available in this branch | Next validation or capability |
+| --- | --- | --- |
+| Space goal | Additional bytes, minimum idle age, preview and shortfall | Compare rebuild costs and offer plans by risk |
+| Accounting | Shared allocation across selected names, available space before and after | Verify external link counts on each backend and test quotas |
+| Workspaces | Git ignored-item checks and generated-folder review | Explicit active-owner signals and a verified recovery workflow |
+| History | In-memory desktop baseline, CLI import and export, two-scan MCP comparison | Durable opt-in local history, retention and change attribution |
+| Budgets | CLI logical budget and a two-point trend | Forecast calibration, opt-in alerts and per-project policies |
+| Exploration | Search by size, age, folder, extension and common file groups | Accessible filters, localization and application-level views |
+| Duplicate discovery | Review names and sizes | Opt-in verified content comparison |
+| Virtual disks | Find common image formats with type:vm | Distinguish host allocation from guest usage and protect mounted data |
+| Performance | Bounded top results for search | Journal recovery tests, high-entry-count profiling and incremental refresh |
+| Distribution | Native installers and portable packages | Signing, package channels and platform verification |
+
+Track the time to the first useful plan, how often a goal is reached, the
+observed change in available space and later regrowth in reproducible fixtures.
+Keep concurrent writes, incomplete scans and recoverable Trash separate.
+An archived workspace must pass a test restore before it counts as recoverable.
+No automatic data collection is required.
+
 ## Phase 1 — disk data for people and tools
 
 * Native Windows metadata scanner with concurrent batched enumeration.
@@ -20,8 +44,7 @@
 * Done: name-only entry storage and a compact child index (about half the memory).
 * Next: accessibility audit (screen-reader labels for custom-painted views), DPI
   and RTL path rendering checks, frame-time and memory profiling at 20M+ entries,
-  saved scans and scan-to-scan diff, optional Explorer reveal behind a scoped
-  proposal.
+  persistent scan history and faster incremental comparisons.
 
 ## Phase 3 — qualify the fast NTFS path (first version done)
 
@@ -41,7 +64,7 @@
 * Done: removal of selected reclaim candidates with explicit approval,
   Recycle-Bin-first execution, protected paths, live path revalidation and
   per-item results ([proposal](docs/proposals/cleanup.md)).
-* Next: directory identity revalidation (needs directory IDs in the snapshot) and
+* Next: capture directory identity during the scan, before candidate analysis, and
   restore from the Trash inside RillDisk.
 * Separate capability for mutation; the read-only MCP remains the default.
 * macOS/Linux distribution (the native Unix scanner, CLI, MCP and desktop already

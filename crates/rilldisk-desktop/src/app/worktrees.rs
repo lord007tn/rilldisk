@@ -246,6 +246,7 @@ pub fn chip(view: &GitView) -> (String, Color32) {
             };
             (text, th.danger)
         }
+        Verdict::IgnoredFiles => ("Ignored files".into(), th.warn),
         Verdict::Locked => ("Locked".into(), th.info),
         Verdict::Active => ("No Git changes · active".into(), th.dim),
         Verdict::CleanIdle => ("No Git changes · idle".into(), th.good),

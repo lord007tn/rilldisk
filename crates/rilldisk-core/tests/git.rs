@@ -367,6 +367,7 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     git(&repo, &["push", "-q", "origin", "main"]);
     let names = [
         "gets-dirty",
+        "gets-ignored",
         "gets-locked",
         "detached",
         "gets-busy",
@@ -446,6 +447,8 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     }
 
     // What changes between the check and the removal.
+    std::fs::write(repo.join(".git/info/exclude"), "private-notes.txt\n").unwrap();
+    std::fs::write(root.join("wt/gets-ignored/private-notes.txt"), "local work").unwrap();
     std::fs::write(root.join("wt/gets-dirty/new.txt"), "unsaved\n").unwrap();
     git(
         &repo,
@@ -493,6 +496,7 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     };
     refused("gets-dirty", "untracked item would be lost");
     refused("gets-locked", "Locked");
+    refused("gets-ignored", "ignored item");
     refused("detached", "exists nowhere else");
     refused("gets-busy", "now shows recent work");
     refused("repo-moved", "could not check it again");

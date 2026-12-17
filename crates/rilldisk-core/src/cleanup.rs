@@ -105,6 +105,8 @@ pub struct CleanupPlan {
     pub covered: usize,
     pub total_logical_bytes: u64,
     pub total_exclusive_bytes: u64,
+    /// Additional allocation whose every observed name is selected. External links may remain.
+    pub shared_selection_bytes: u64,
     pub total_files: u64,
 }
 
@@ -138,7 +140,10 @@ pub struct CleanupReport {
     pub refused: Vec<Refusal>,
     pub removed: usize,
     pub failed: usize,
+    /// Legacy estimate from scan metadata. Never a measured free-space change.
     pub freed_bytes: u64,
+    pub available_before_bytes: Option<u64>,
+    pub available_after_bytes: Option<u64>,
     pub cancelled: bool,
     /// Steps RillDisk does not take itself, such as `git worktree prune`.
     pub follow_ups: Vec<String>,
@@ -489,6 +494,7 @@ pub fn plan(
     CleanupPlan {
         mode,
         total_logical_bytes: items.iter().map(|i| i.logical_bytes).sum(),
+        shared_selection_bytes: crate::insights::shared_selection(snapshot, &ids),
         total_exclusive_bytes: items.iter().map(|i| i.exclusive_bytes).sum(),
         total_files: items.iter().map(|i| i.file_count).sum(),
         items,
@@ -531,6 +537,7 @@ pub fn execute_with(
     remover: &mut dyn FnMut(&Path, CleanupMode) -> Result<(), String>,
 ) -> CleanupReport {
     let plan = plan(snapshot, report, selected, mode, guard);
+    let available_before_bytes = crate::available_space(&snapshot.summary.root);
     control.total.store(plan.items.len(), Ordering::Relaxed);
     control.done.store(0, Ordering::Relaxed);
     control.freed.store(0, Ordering::Relaxed);
@@ -611,6 +618,8 @@ pub fn execute_with(
     }
     CleanupReport {
         mode,
+        available_before_bytes,
+        available_after_bytes: crate::available_space(&snapshot.summary.root),
         removed: removed.len(),
         freed_bytes: removed
             .iter()

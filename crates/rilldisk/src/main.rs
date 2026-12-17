@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rilldisk_core::{
     Backend, ReclaimDiscovery, ReclaimReport, Safety, ScanControl, ScanOptions, Snapshot, Summary,
     protect::{self, Protected},
-    scan, volumes,
+    scan,
+    search::parse_size,
+    volumes,
 };
 use std::{
     ffi::OsString,
@@ -23,6 +25,8 @@ mod cleanup;
 mod mcp;
 mod setup;
 mod update;
+
+const BASELINE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -88,6 +92,53 @@ impl From<BackendArg> for Backend {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Save a private JSON summary of this root and its immediate folders.
+    Baseline {
+        #[command(flatten)]
+        args: ScanArgs,
+    },
+    /// Compare folder growth against a previous baseline. JSON output.
+    Compare {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        baseline: PathBuf,
+        /// Optional maximum logical size of the scanned project.
+        #[arg(long, value_parser = parse_size)]
+        budget: Option<u64>,
+    },
+    /// Simulate reclaiming additional space without removing anything. JSON output.
+    Plan {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long, value_parser = parse_size)]
+        recover: u64,
+        #[arg(long, default_value_t = 14)]
+        idle_days: u64,
+    },
+    /// List worktrees and the generated folders inside each. Never removes anything.
+    Workspaces {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        git: bool,
+    },
+    /// Search by name and filters such as type:vm, size:>1GB and modified:<7d.
+    Search {
+        #[command(flatten)]
+        args: ScanArgs,
+        query: String,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+    },
+    /// Find matching names and file lengths. Contents are not verified.
+    Matches {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long, default_value = "10MiB", value_parser = parse_size)]
+        min_size: u64,
+    },
+
     /// Scan a directory or drive without reading file contents.
     Scan {
         #[command(flatten)]
@@ -261,7 +312,148 @@ enum ReportFormat {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<ExitCode> {
+    use rilldisk_core::insights::{self, Baseline};
     match Cli::parse().command {
+        Command::Baseline { args } => {
+            run(args, Hint::Stderr, |w, s| {
+                let baseline = Baseline::capture(s).map_err(anyhow::Error::msg)?;
+                let encoded = serde_json::to_vec(&baseline)?;
+                anyhow::ensure!(encoded.len() < BASELINE_LIMIT, "Baseline exceeds 16 MiB");
+                w.write_all(&encoded)?;
+                writeln!(w)?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Compare {
+            args,
+            baseline,
+            budget,
+        } => {
+            use std::io::Read;
+            let metadata = std::fs::symlink_metadata(&baseline)?;
+            anyhow::ensure!(metadata.is_file(), "Expected a regular baseline file");
+            let mut bytes = Vec::new();
+            std::fs::File::open(&baseline)?
+                .take(BASELINE_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= BASELINE_LIMIT, "Baseline exceeds 16 MiB");
+            let old: Baseline = serde_json::from_slice(&bytes)?;
+            run(args, Hint::Stderr, |w, s| {
+                let new = Baseline::capture(s).map_err(anyhow::Error::msg)?;
+                let changes = new.changes(&old).map_err(anyhow::Error::msg)?;
+                let elapsed = new.started_unix_ms - old.started_unix_ms;
+                let growth = new.logical_bytes as i128 - old.logical_bytes as i128;
+                anyhow::ensure!(
+                    growth >= i64::MIN as i128,
+                    "Baseline size exceeds supported change range"
+                );
+                let rate =
+                    (elapsed >= 86_400_000).then(|| growth as f64 * 86_400_000.0 / elapsed as f64);
+                let forecast = budget
+                    .zip(rate)
+                    .filter(|(b, r)| *b > new.logical_bytes && *r > 0.0)
+                    .map(|(b, r)| (b - new.logical_bytes) as f64 / r);
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "root":new.root,
+                    "elapsed_ms":elapsed,
+                    "logical_change_bytes":growth,
+                    "before_allocated_bytes":old.allocated_bytes,
+                    "after_allocated_bytes":new.allocated_bytes,
+                    "budget_bytes":budget,
+                    "over_budget_bytes":budget.map(|b|new.logical_bytes.saturating_sub(b)),
+                    "linear_days_to_budget":forecast,
+                    "folders":changes
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Search { args, query, limit } => run(args, Hint::Stderr, |w, s| {
+            let filter = rilldisk_core::search::Filter::parse(&query, now_ms());
+            let (total, ids) = filter.largest(s, limit as usize);
+            let entries = ids.into_iter().map(|id| s.view(id)).collect::<Vec<_>>();
+            writeln!(
+                w,
+                "{}",
+                serde_json::json!({"complete":s.summary.complete,"total":total,"entries":entries})
+            )?;
+            Ok(())
+        })
+        .await,
+        Command::Matches { args, min_size } => {
+            run(args, Hint::Stderr, |w, s| {
+                let groups = insights::possible_duplicates(s, min_size)
+                    .into_iter()
+                    .map(|ids| ids.into_iter().map(|i| s.view(i)).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "complete":s.summary.complete,
+                    "content_verified":false,
+                    "groups":groups
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Plan {
+            args,
+            recover,
+            idle_days,
+        } => {
+            run(args, Hint::Stderr, |w, s| {
+                let report = insight_report(s)?;
+                let plan = insights::propose(
+                    s,
+                    &report,
+                    recover,
+                    idle_days,
+                    &rilldisk_core::cleanup::Guard::system(),
+                );
+                let items: std::collections::HashMap<_, _> =
+                    report.candidates.iter().map(|c| (c.entry_id, c)).collect();
+                let selected: Vec<_> = plan.entries.iter().map(|id| items[id]).collect();
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "proposal":plan,
+                    "items":selected,
+                    "notice":report.notice
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Workspaces { args, git } => {
+            run(args, Hint::Stderr, |w, s| {
+                let mut report = insight_report(s)?;
+                if git {
+                    report.inspect_git(now_ms(), rilldisk_core::git::DEFAULT_STALE_DAYS);
+                }
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "complete":report.scan_complete,
+                    "protected_excluded":report.protected_excluded,
+                    "ownership_checked":false,
+                    "workspaces":insights::workspaces(&report)
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
         Command::Update {
             check,
             yes,
@@ -457,6 +649,12 @@ async fn main() -> Result<ExitCode> {
 }
 
 /// The `--protect` paths. Relative paths are refused rather than guessed.
+fn insight_report(snapshot: &Snapshot) -> Result<ReclaimReport> {
+    let mut report = ReclaimDiscovery::new(snapshot).into_report(now_ms());
+    report.exclude_protected(&Protected::load().map_err(anyhow::Error::msg)?);
+    Ok(report)
+}
+
 fn extra_protections(paths: &[PathBuf]) -> Result<Protected> {
     let mut protected = Protected::default();
     for path in paths {
@@ -772,13 +970,17 @@ fn write_scan(
         Format::Jsonl => {
             serde_json::to_writer(
                 &mut *writer,
-                &serde_json::json!({"type":"summary", "data": snapshot.summary}),
+                &serde_json::json!({
+                "type":"summary", "data": snapshot.summary
+                }),
             )?;
             writeln!(writer)?;
             for entry in &snapshot.entries {
                 serde_json::to_writer(
                     &mut *writer,
-                    &serde_json::json!({"type":"entry", "data": snapshot.view(entry.id)}),
+                    &serde_json::json!({
+                    "type":"entry", "data": snapshot.view(entry.id)
+                    }),
                 )?;
                 writeln!(writer)?;
             }
@@ -805,8 +1007,8 @@ fn write_scan(
             if report.candidate_count > 0 {
                 writeln!(
                     writer,
-                    "\nReclaimable: frees {} {} on disk ({} total size) in {} candidates. Run `rilldisk reclaim` on this path for details.",
-                    floor_word(&report),
+                    "\nPotential recovery: {} {} on disk ({} total size) in {} candidates. Run `rilldisk reclaim` on this path for details.",
+                    estimate_word(&report),
                     human(report.total_exclusive_bytes),
                     human(report.total_logical_bytes),
                     report.candidate_count
@@ -829,8 +1031,8 @@ fn write_reclaim(
     let frees: u64 = outer.map(|c| c.exclusive_bytes).sum();
     writeln!(
         writer,
-        "\nReclaimable: frees {} {} on disk ({} total size) in {} candidates (>= {}).",
-        floor_word(report),
+        "\nPotential recovery: {} {} on disk ({} total size) in {} candidates (>= {}).",
+        estimate_word(report),
         human(frees),
         human(size),
         report.candidates.len(),
@@ -921,26 +1123,6 @@ fn options(
     }
 }
 
-fn parse_size(text: &str) -> Result<u64, String> {
-    let text = text.trim();
-    let split = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(split);
-    let number: f64 = number
-        .parse()
-        .map_err(|_| format!("invalid size: {text}"))?;
-    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        "t" | "tb" | "tib" => 1 << 40,
-        other => return Err(format!("unknown size unit: {other}")),
-    };
-    Ok((number * multiplier as f64) as u64)
-}
-
 pub(crate) fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut size = bytes as f64;
@@ -952,13 +1134,12 @@ pub(crate) fn human(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-/// "at least" when every candidate's allocated size is known (FREES is then a
-/// floor); "about" when some fell back to file length.
-pub(crate) fn floor_word(report: &ReclaimReport) -> &'static str {
+/// A folder scan can miss links outside the root.
+pub(crate) fn estimate_word(report: &ReclaimReport) -> &'static str {
     if report.total_allocated_bytes.is_some() {
-        "at least"
-    } else {
         "about"
+    } else {
+        "roughly (allocation unknown)"
     }
 }
 

@@ -81,8 +81,8 @@ with Git checks on, which also covers worktrees not checked yet; the CLI with
 `--git`) is checked with Git again right before removal, using the read-only
 commands in [git-inspection.md](git-inspection.md); unknown or changed state is
 refused. Without a Git verdict (checks off, or the CLI without `--git`) a worktree
-takes the explicit Review-first path and nothing claims Git was asked. Git does not
-see ignored files or running programs, so worktrees stay Review first either way.
+takes the explicit Review-first path and nothing claims Git was asked. Git checks now include ignored items but cannot
+detect running programs, so worktrees stay Review first either way.
 Cleanup never runs a Git command that changes anything: removing a linked worktree
 folder leaves a stale entry in the original repository's `.git/worktrees`, and the
 result tells the user to run `git worktree prune` there once they will not restore

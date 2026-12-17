@@ -36,8 +36,8 @@ repositories, Git's own verdicts. Frames play at a fixed rate, not in real time.
 * **Finds what can go.** `node_modules`, `target`, `.next`, `.venv`, Unity
   `Library`, package caches, temp folders and Git worktrees, including the ones
   Claude Code, Codex, T3 Code, Cursor and Conductor create. Each candidate has a
-  safety class, a reason, idle time, a suggested command, and the space removing
-  it would actually free once hard links are counted.
+  safety class, a reason, idle time, a suggested command, and an estimate of space
+  excluding shared files observed during the scan.
 * **Asks Git about worktrees.** Uncommitted changes, commits that exist only in that
   worktree, locks and the last commit, from your own `git`, read-only.
 * **Removes only what you confirm.** Ticked folders go to the Recycle Bin / Trash
@@ -118,8 +118,8 @@ Each verdict comes with the next step to take (commit or stash, make a branch,
 unlock, or `git worktree remove`). Worktrees stay **Review first** whatever Git says,
 because Git cannot see everything:
 
-* **Ignored files** (`.env`, local settings, scratch files) are not reported by
-  `git status`.
+* **Ignored files** reported by Git block checked worktree removal, including
+  ignored directories such as dependencies. Review generated folders separately.
 * **A running agent** is not detected. An idle time only says nothing changed for a
   while.
 * **"Not on any remote"** uses your remote-tracking branches as of your last fetch;
@@ -139,7 +139,7 @@ activity since it was judged idle, or cannot answer.
   12.0 MiB    12.0 MiB  Review first    25d  Git worktree               D:\code\atlas-web\.claude\worktrees\spike-cache
                         git: Commits only here - 1 commit on a detached HEAD exists nowhere else; last work 25 days ago; detached HEAD.
   12.0 MiB    12.0 MiB  Review first    41d  Git worktree               D:\code\atlas-web\.claude\worktrees\fix-login
-                        git: Clean and idle - No changes Git reports (ignored files are not checked); last work 41 days ago; branch fix-login (no remote; kept in the repository).
+                        git: Clean and idle - No changes or ignored items reported by Git; last work 41 days ago; branch fix-login (no remote; kept in the repository).
 ```
 
 <sub>From a synthetic test repository; suggested commands omitted.</sub>
@@ -169,8 +169,10 @@ allocated space, without files hard-linked elsewhere in the scan (pnpm and Cargo
 hard-link a lot, and sparse or compressed files take less than their length, so
 the two can differ greatly; scan the whole drive for the most accurate figure).
 The desktop's Size / On disk switch changes the size figures; what removal frees
-is always on disk. It reads "at least" only when every allocation is known, and
-"about" when some sizes fell back to file length.
+is an estimate. Files linked outside the scan may remain. The confirmation
+separately lists additional allocation with all observed names selected.
+After cleanup, check available space before and after on the scanned volume.
+Other programs may change it too. Items in Trash may still occupy space.
 
 **Clean up** has two halves: **Safe to delete** (Regenerable and Cache folders that
 tools rebuild or re-download) and **Review first** (folders that may hold unique
@@ -215,9 +217,47 @@ config change before writing it (with a backup), and checks the connection
 | `query_entries` | Children, largest files or path search, paginated |
 | `find_reclaimable` | Cleanup candidates with safety, reason, idle days and suggested command |
 | `file_types` | Space by extension |
+| `simulate_cleanup` | Estimate recovery and any shortfall |
+| `workspace_inventory` | Worktrees and generated folders |
+| `compare_scans` | Folder growth across consecutive complete scans |
 
 There is no delete, move, shell, Git or content-read tool: your assistant proposes,
 you decide. See [docs/MCP.md](docs/MCP.md).
+
+## Plan and compare
+
+After scanning, open **Plan & compare**. Enter the additional space you want to
+recover and the minimum idle time. Build a plan, review the folders in Clean up,
+then confirm or cancel. Nothing is removed by building a plan. Partial scans
+cannot produce one. **Remember this scan** keeps a summary in memory for
+comparison with later scans of the same folder until you forget it or quit.
+
+![Plan showing a shortfall on a synthetic drive](docs/media/storage-plan.png)
+
+[Watch a plan go to review](docs/media/storage-plan.mp4) ·
+[Workspace footprints](docs/media/storage-workspaces.png)
+
+The CLI emits JSON for these read-only commands. Save baselines outside the
+scanned folder and keep them private. They contain root and folder names.
+
+```powershell
+rilldisk baseline D:\code -o D:\before.json
+rilldisk compare D:\code --baseline D:\before.json --budget 100GB
+rilldisk plan D:\code --recover 5GB --idle-days 30
+rilldisk workspaces D:\code --git
+rilldisk search D:\code "type:vm size:>1GB"
+rilldisk matches D:\code --min-size 100MB
+```
+
+Compare reports changes in top-level folder lengths and the total logical size
+change including root files. A linear budget forecast requires two complete
+scans at least a day apart and positive growth. Use the same scan settings.
+Import accepts a regular JSON baseline up to 16 MiB.
+Search also works in the app. Combine plain text with `folder:Downloads`,
+`modified:<7d`, `size:>100MB` and `type:pdf`. The groups `type:video`,
+`type:model` and `type:vm` match common extensions. Matches finds files
+with identical names and lengths, excluding observed hard links. Contents
+can differ. Never remove a file on this evidence alone.
 
 ## CLI
 
@@ -233,8 +273,9 @@ must be new; existing files are never overwritten.
 
 ## Privacy and network
 
-* **Read:** file and folder names, sizes, dates and attributes. File contents are
-  never opened by RillDisk. The Git check runs your `git`, which reads repository
+* **Read:** file and folder names, sizes, dates and attributes. The scanner never opens
+  file contents. The CLI comparison command reads the supplied baseline.
+  The Git check runs your `git`, which reads repository
   metadata and compares working files as `git status` always does.
 * **Network:** only the update check (GitHub release feed), which you can turn off.
   No telemetry, no accounts, no listening port.
@@ -262,8 +303,8 @@ must be new; existing files are never overwritten.
   streams and snapshots are excluded. Scans are live, not atomic snapshots.
 * **Folder identity** for cleanup is recorded when candidates are found, right
   after the scan; a folder swapped in during the scan itself is not detected.
-* **Git checks** see what `git status` sees: not ignored files, not running
-  processes, and remote state only as of your last fetch.
+* **Git checks** include ignored items reported by Git. They cannot establish
+  whether a process owns a workspace. Remote state is as of the last fetch.
 * **Platforms.** Windows is the primary platform. Linux and macOS builds are built
   and tested in CI; macOS performance has not been measured. Builds are unsigned.
 

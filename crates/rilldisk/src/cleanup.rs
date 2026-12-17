@@ -124,10 +124,10 @@ pub fn run(
         }
         writeln!(
             err,
-            "{} folders, {} files, frees {} {} on disk{}.",
+            "{} folders, {} files, estimated footprint {} {} on disk{}.",
             plan.items.len(),
             plan.total_files,
-            crate::floor_word(report),
+            crate::estimate_word(report),
             human(plan.total_exclusive_bytes),
             if mode == CleanupMode::Trash {
                 format!(" once the {} is emptied", CleanupMode::trash_name())
@@ -135,6 +135,13 @@ pub fn run(
                 String::new()
             }
         )?;
+        if plan.shared_selection_bytes > 0 {
+            writeln!(
+                err,
+                "All observed links selected to an additional {}. External links may remain.",
+                human(plan.shared_selection_bytes)
+            )?;
+        }
         if mode == CleanupMode::Permanent {
             write!(err, "This cannot be undone. Type 'delete' to continue: ")?;
         } else {
@@ -195,11 +202,11 @@ pub fn run(
         };
         writeln!(
             writer,
-            "{verb}; frees {} {} on disk{}. {} failed, {} skipped{}.",
-            crate::floor_word(report),
+            "{verb}; estimated footprint {} {} on disk{}. {} failed, {} skipped{}.",
+            crate::estimate_word(report),
             human(result.freed_bytes),
             if mode == CleanupMode::Trash {
-                " once it is emptied"
+                " (pending emptying the bin)"
             } else {
                 ""
             },
@@ -212,7 +219,16 @@ pub fn run(
                     .count(),
             if result.cancelled { ", cancelled" } else { "" }
         )?;
-        writeln!(writer, "\n{:<9} {:>10}  PATH", "STATUS", "FREES")?;
+        match (result.available_before_bytes, result.available_after_bytes) {
+            (Some(before), Some(after)) => writeln!(
+                writer,
+                "Available on scan volume: {} -> {} (includes other disk activity)",
+                human(before),
+                human(after)
+            )?,
+            _ => writeln!(writer, "Available space change unknown")?,
+        }
+        writeln!(writer, "\n{:<9} {:>10}  PATH", "STATUS", "ESTIMATE")?;
         for r in &result.items {
             let (status, frees, note) = match &r.outcome {
                 Outcome::Removed { freed_bytes } => ("removed", human(*freed_bytes), String::new()),

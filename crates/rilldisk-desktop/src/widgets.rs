@@ -204,7 +204,7 @@ pub fn tabs(
 ) -> Option<usize> {
     let th = t();
     let mut clicked = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (i, (label, badge)) in items.iter().enumerate() {
             let font = style::semibold(13.0);
