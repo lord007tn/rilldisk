@@ -121,6 +121,15 @@ def main():
             hidden = tool("find_reclaimable", {"scan_id": job, "min_bytes": 0})
             assert [c["category"] for c in hidden["candidates"]] == ["build_output"], hidden
             assert hidden["protected_excluded"] == 1 and hidden["protected_paths_error"] is None, hidden
+            protected_file.write_text(str(root / "app"), encoding="utf-8")
+            request = {"scan_id": job, "recover_bytes": 10000, "idle_days": 0}
+            guarded = tool("simulate_cleanup", request)
+            assert guarded["protected_excluded"] == 1 and guarded["total"] == 0, guarded
+            protected_file.write_bytes(b"\xff")
+            failed = send("tools/call", {"name": "simulate_cleanup", "arguments": request})
+            assert "error" in failed or failed["result"].get("isError"), failed
+            assert "Cannot read protected paths" in json.dumps(failed), failed
+            protected_file.write_text("", encoding="utf-8")
             bad = send("tools/call", {"name": "find_reclaimable", "arguments": {"scan_id": job, "category": "photos"}})
             assert "error" in bad or bad["result"].get("isError"), bad
             types = tool("file_types", {"scan_id": job, "limit": 2})
@@ -155,6 +164,7 @@ def main():
                         time.sleep(0.01)
                     assert status["status"] == "complete", status
                 failed = send("tools/call", {"name": "compare_scans", "arguments": {"scan_id": current}})
+                assert "error" in failed or failed["result"].get("isError"), failed
                 assert "Folder name is not Unicode" in json.dumps(failed), failed
             for index in range(3000):
                 (root / f"cancel-{index:04}").mkdir()

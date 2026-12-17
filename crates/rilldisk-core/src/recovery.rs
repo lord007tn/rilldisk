@@ -63,24 +63,35 @@ fn absent(path: &Path) -> Result<bool> {
     }
 }
 
+fn git_path(root: &Path, what: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(git_text(
+        root,
+        &["rev-parse", "--path-format=absolute", what],
+    )?);
+    ensure!(path.is_absolute(), "Expected an absolute Git path");
+    Ok(simplify(path.canonicalize()?))
+}
+
 impl Workspace {
     fn inspect(path: &Path, standalone: bool) -> Result<Self> {
         ensure!(plain(path)?.is_dir(), "Expected a directory");
         let root = simplify(path.canonicalize()?);
         let marker = root.join(".git");
         plain(&marker)?;
-        let locate = |what: &str| -> Result<PathBuf> {
-            let s = git_text(&root, &["rev-parse", "--path-format=absolute", what])?;
-            let p = PathBuf::from(s);
-            ensure!(p.is_absolute(), "Expected an absolute Git path");
-            Ok(simplify(p.canonicalize()?))
-        };
         ensure!(
-            locate("--show-toplevel")? == root,
+            git_path(&root, "--show-toplevel")? == root,
             "Select the workspace root"
         );
-        let admin = locate("--git-dir")?;
-        let common = locate("--git-common-dir")?;
+        let admin = git_path(&root, "--git-dir")?;
+        let common = git_path(&root, "--git-common-dir")?;
+        // The copy skips .git. Never copy an embedded alternative Git directory
+        // as ordinary workspace data (it may contain hooks and private config).
+        for dir in [&admin, &common] {
+            ensure!(
+                !within(dir, &root) || within(dir, &marker),
+                "Git administration data inside the working tree outside .git is unsupported"
+            );
+        }
         if standalone {
             ensure!(
                 admin == marker && common == admin && absent(&marker.join("config"))?,
@@ -196,6 +207,7 @@ impl Workspace {
                 }
                 remaining -= n as u64;
             }
+            crate::comparison::require_eof(&mut input)?;
             let after = input.metadata()?;
             ensure!(
                 after.len() == before.len() && after.modified()? == before.modified()?,
@@ -345,6 +357,21 @@ pub fn ignored_build(root: &Path, candidate: &crate::Candidate) -> bool {
     let Some(path) = relative.to_str() else {
         return false;
     };
+    // Resolve again on each eligibility check, including after confirmation.
+    let Ok(real) = candidate.path.canonicalize().map(simplify) else {
+        return false;
+    };
+    if !crate::cleanup::same(&real, &candidate.path) {
+        return false;
+    }
+    for what in ["--git-dir", "--git-common-dir"] {
+        let Ok(dir) = git_path(root, what) else {
+            return false;
+        };
+        if within(&dir, &real) || within(&real, &dir) {
+            return false;
+        }
+    }
     let path = format!("./{path}");
     git::run(root, &["check-ignore", "-q", "--", &path]).is_ok()
         && git::run(

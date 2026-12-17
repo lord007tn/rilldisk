@@ -583,6 +583,19 @@ fn rehearsal_and_hibernation_require_live_copies_and_confirmation() {
     ];
     let plan = invoke(&args, true);
     assert_eq!(plan["build_folders"].as_array().unwrap().len(), 1);
+    #[cfg(windows)]
+    {
+        let denied = Command::new(env!("CARGO_BIN_EXE_rilldisk"))
+            .current_dir(t.path())
+            .args(&args)
+            .arg("--move-to-trash")
+            .output()
+            .unwrap();
+        assert_eq!(denied.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("--check-processes"));
+        args.push("--check-processes");
+        assert_eq!(invoke(&args, true), plan);
+    }
     args.push("--move-to-trash");
     invoke(&args, false);
     args.pop();

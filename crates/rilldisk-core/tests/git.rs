@@ -580,3 +580,50 @@ fn detached_workspace_roundtrip_preserves_staging_ignored_and_untracked_files() 
     );
     assert!(!root.join("bad").exists());
 }
+
+#[test]
+fn ignored_build_must_not_include_the_real_git_directory() {
+    if !have_git() {
+        return;
+    }
+    for relative in ["target", "target/admin"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = rilldisk_core::simplify(temp.path().canonicalize().unwrap()).join("repo");
+        let admin = root.join(relative);
+        std::fs::create_dir_all(admin.parent().unwrap()).unwrap();
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                admin.to_str().unwrap(),
+                ".",
+            ],
+        );
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        git(&root, &["add", "Cargo.toml", ".gitignore"]);
+        git(&root, &["commit", "-qm", "initial"]);
+        let s = scan(&root, ScanOptions::default(), Arc::default()).unwrap();
+        let report = find_reclaimable(&s, now_ms());
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|c| c.path == root.join("target"))
+            .unwrap();
+        assert!(
+            !rilldisk_core::recovery::ignored_build(&root, candidate),
+            "{relative}"
+        );
+        let checkpoint = temp.path().join("checkpoint");
+        let error = rilldisk_core::recovery::copy_workspace(&root, &checkpoint, u64::MAX, None)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Git administration data"),
+            "{error}"
+        );
+        assert!(!checkpoint.exists());
+        git(&root, &["rev-parse", "--verify", "HEAD"]);
+    }
+}

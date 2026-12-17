@@ -88,6 +88,15 @@ pub struct Comparison {
     pub right_bytes: u64,
 }
 
+pub(crate) fn require_eof(input: &mut impl Read) -> io::Result<()> {
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::other(
+            "File contains data beyond its reported length",
+        ));
+    }
+    Ok(())
+}
+
 /// Compare two caller-selected primary streams without retaining file contents.
 pub fn verify_pair(left: &Path, right: &Path) -> io::Result<Comparison> {
     let mut a = open_regular(left)?;
@@ -110,6 +119,11 @@ pub fn verify_pair(left: &Path, right: &Path) -> io::Result<Comparison> {
             }
             remaining -= n as u64;
         }
+    }
+    // Some virtual files have a stable length of zero but still return bytes.
+    if equal {
+        require_eof(&mut a)?;
+        require_eof(&mut b)?;
     }
     for (path, file, expected) in [(left, &a, &first), (right, &b, &second)] {
         if stamp(file)? != *expected || stamp(&open_regular(path)?)? != *expected {

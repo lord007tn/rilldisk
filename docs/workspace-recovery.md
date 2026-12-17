@@ -26,11 +26,19 @@ rilldisk hibernate $project --checkpoint $backup --restored $trial --receipt $re
 
 The last command previews ignored, untracked build output idle for at least
 14 days. Inspect the restored checkout and compare its staged changes,
-working files and commit with the source. Opening an editor or running Git
-can refresh the restored index and invalidate the receipt. A mismatch stops
-hibernation. Keep the original and repeat with fresh destinations if needed.
+working files and commit with the source. Avoid refreshing the Git index in
+**all three locations** (source, checkpoint and restored checkout). Even
+`git status` can rewrite the index without changing file contents. Use
+`git --no-optional-locks status` for inspection and keep editors closed.
+An index change invalidates the receipt and stops hibernation. Keep the
+original and repeat with fresh destinations if needed.
 
 To request an interactive review, add `--move-to-trash` to the preview.
+On Windows, also pass `--check-processes` to allow RillDisk to look up
+running programs' executable paths before planning and again after
+confirmation. This flag is optional for a preview. The check cannot detect
+every open file, so stop active work first.
+
 The confirmation lists every selected path. The command verifies the three
 trees again before passing the selection to core cleanup. It has no permanent
 or unattended mode. It leaves the checkout and both recovery copies in place.
@@ -50,6 +58,8 @@ This is not a complete backup of a drive. Do not rely on it for ACLs,
 alternate data streams, extended attributes, timestamps, hard link relationships
 or other filesystem metadata. Symlinks, junctions, submodules, shallow or
 split-index layouts, incomplete Git state and some specialized repositories
-are unsupported. An error can leave a partial destination. Never treat a
+are unsupported. RillDisk also refuses a Git administration directory
+inside the working tree outside `.git`, such as a separate Git directory
+named `target`. An error can leave a partial destination. Never treat a
 partial directory as a backup. A receipt checks consistency and cannot prove
 who created a copy. [Detailed scope](proposals/workspace-recovery.md).

@@ -109,8 +109,13 @@ enum Command {
         max_size: u64,
         #[arg(long, default_value_t = 14)]
         idle_days: u64,
+        /// Check running executable locations before planning and again after confirmation.
+        #[cfg(windows)]
+        #[arg(long)]
+        check_processes: bool,
         /// Review interactively before moving eligible folders to Trash. No permanent mode.
         #[arg(long)]
+        #[cfg_attr(windows, arg(requires = "check_processes"))]
         move_to_trash: bool,
     },
     /// Append a private scan summary and evaluate this project's saved logical budget.
@@ -470,12 +475,11 @@ async fn main() -> Result<ExitCode> {
             read_contents,
             max_size,
             idle_days,
+            #[cfg(windows)]
+            check_processes,
             move_to_trash,
         } => {
-            use rilldisk_core::{
-                cleanup::Guard,
-                recovery::{ignored_build, verify_rehearsal},
-            };
+            use rilldisk_core::recovery::{ignored_build, verify_rehearsal};
             anyhow::ensure!(
                 read_contents && args.output.is_none() && !args.cross_filesystems,
                 "Use --read-contents with local, terminal output"
@@ -489,10 +493,11 @@ async fn main() -> Result<ExitCode> {
                 let root = &snapshot.summary.root;
                 let check = || verify_rehearsal(root, &checkpoint, &restored, &receipt, max_size);
                 check()?;
-                let mut guard = Guard::system();
-                let mut report = insight_report(snapshot)?;
+                let (mut report, mut guard) = insight_report(snapshot)?;
                 #[cfg(windows)]
-                rilldisk_core::activity::check(&mut report, Some(&mut guard))?;
+                if check_processes {
+                    rilldisk_core::activity::check(&mut report, Some(&mut guard))?;
+                }
                 guard.protect_tree(&root.join(".git"), "Git administration data");
                 let plan = insights::propose(snapshot, &report, u64::MAX, idle_days, &guard);
                 let ids: std::collections::HashSet<_> = plan.entries.into_iter().collect();
@@ -512,7 +517,7 @@ async fn main() -> Result<ExitCode> {
                             "Git eligibility changed. Stopping."
                         );
                         #[cfg(windows)]
-                        {
+                        if check_processes {
                             let active = rilldisk_core::activity::check(&mut report.clone(), None)?;
                             anyhow::ensure!(
                                 active.running_in_candidates.is_empty(),
@@ -646,8 +651,7 @@ async fn main() -> Result<ExitCode> {
             owners,
         } => {
             run(args, Hint::Stderr, |w, s| {
-                let mut guard = rilldisk_core::cleanup::Guard::system();
-                let mut report = insight_report(s)?;
+                let (mut report, mut guard) = insight_report(s)?;
                 let activity = check_processes
                     .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
                     .transpose()?;
@@ -685,7 +689,7 @@ async fn main() -> Result<ExitCode> {
             owners,
         } => {
             run(args, Hint::Stderr, |w, s| {
-                let mut report = insight_report(s)?;
+                let (mut report, _) = insight_report(s)?;
                 if git {
                     report.inspect_git(now_ms(), rilldisk_core::git::DEFAULT_STALE_DAYS);
                 }
@@ -928,10 +932,10 @@ fn read_baselines(paths: &[PathBuf]) -> Result<Vec<rilldisk_core::insights::Base
     Ok(series)
 }
 
-fn insight_report(snapshot: &Snapshot) -> Result<ReclaimReport> {
+fn insight_report(snapshot: &Snapshot) -> Result<(ReclaimReport, rilldisk_core::cleanup::Guard)> {
     let mut report = ReclaimDiscovery::new(snapshot).into_report(now_ms());
-    report.exclude_protected(&Protected::load().map_err(anyhow::Error::msg)?);
-    Ok(report)
+    let guard = rilldisk_core::insights::planning_guard(&mut report).map_err(anyhow::Error::msg)?;
+    Ok((report, guard))
 }
 
 /// The `--protect` paths. Relative paths are refused rather than guessed.

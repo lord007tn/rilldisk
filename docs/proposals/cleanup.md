@@ -155,7 +155,11 @@ and the caller's explicit consent to re-read all three. Only idle, ignored
 build output with no tracked files can qualify. Never select a checkout,
 dependency folder, cache or Git administration directory. Require both the
 move-to-trash flag and interactive terminal confirmation. No unattended or
-permanent mode. Recheck receipts and Git eligibility after the prompt.
+permanent mode. On Windows, require `--check-processes` for removal and
+only check executable paths on previews that supply the flag. Repeat the
+process check after confirmation on Windows. Recheck receipts and Git
+eligibility after the prompt, including overlap with either resolved Git
+administration directory or common directory.
 Keep the original checkout, checkpoint and test restoration. The user must
 stop active work first. Neither the checks nor a receipt prevent concurrent
 writes. On the same volume, the recovery copies can use more than is saved.

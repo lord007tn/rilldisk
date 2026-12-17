@@ -145,12 +145,36 @@ fn history_checks_all_samples_and_limits_the_influence_of_a_spike() {
     assert_eq!(series.points[2].over_budget_bytes, Some(800));
     assert_eq!(series.points[4].over_budget_bytes, Some(0));
     assert!(insights::history(&[], &current, None).is_err());
+    assert!(insights::history(std::slice::from_ref(&current), &current, None).is_err());
+    let repeated = [point(0, 100), point(1, 1000), point(1, 1000), point(2, 120)];
+    assert!(insights::history(&repeated, &current, None).is_err());
     days.swap(1, 2);
     assert!(insights::history(&days, &current, None).is_err());
     days.swap(1, 2);
     days[2].complete = false;
     assert!(insights::history(&days, &current, None).is_err());
     assert!(rilldisk_core::comparison::open_regular(temp.path()).is_err());
+}
+
+#[test]
+fn comparison_checks_eof_even_for_empty_files() {
+    use rilldisk_core::comparison::verify_pair;
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    fs::write(&a, []).unwrap();
+    fs::write(&b, []).unwrap();
+    assert!(verify_pair(&a, &b).unwrap().equal_contents);
+    #[cfg(target_os = "linux")]
+    {
+        let virtual_file = Path::new("/proc/sys/kernel/ostype");
+        if fs::metadata(virtual_file).is_ok_and(|m| m.len() == 0)
+            && fs::read(virtual_file).is_ok_and(|data| !data.is_empty())
+        {
+            assert!(verify_pair(&a, virtual_file).is_err());
+            assert!(verify_pair(virtual_file, &b).is_err());
+        }
+    }
 }
 
 #[test]
@@ -163,6 +187,12 @@ fn link_verification_refuses_a_changed_file() {
     fs::write(&output, vec![7; 65536]).unwrap();
     let s = snapshot(root);
     let report = find_reclaimable(&s, s.summary.started_unix_ms as u64 + 86_400_000);
+    let guard = Guard::built_in();
+    let (verified, _) = insights::check_plan_links(&s, report.clone(), 0, &guard).unwrap();
+    let plan = insights::propose(&s, &verified, 1, 0, &guard);
+    assert_eq!(plan.entries, [report.candidates[0].entry_id]);
+    assert!(plan.estimated_bytes > 0);
+    assert_eq!(plan.estimated_bytes, report.candidates[0].exclusive_bytes);
     fs::write(&output, b"changed").unwrap();
     assert!(insights::check_plan_links(&s, report, 0, &Guard::built_in()).is_err());
 }

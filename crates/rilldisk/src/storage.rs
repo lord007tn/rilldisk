@@ -159,19 +159,22 @@ pub fn record(
     let dest = store.join(format!("rilldisk-{}.json", scan.started_unix_ms));
     let data = serde_json::to_vec(&Record { scan, budget })?;
     ensure!(data.len() <= super::BASELINE_LIMIT, "Summary too large");
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(dest)
-        .context("Cannot create a new history file")?;
-    file.write_all(&data)?;
-    file.sync_all()?;
+    publish_history(&dest, |file| file.write_all(&data))?;
     Ok((value, over.is_some_and(|v| v > 0)))
+}
+
+fn publish_history(
+    dest: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut staged =
+        tempfile::NamedTempFile::new_in(dest.parent().context("Missing history directory")?)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(dest)
+        .context("Cannot publish a new history file")?;
+    Ok(())
 }
 
 pub fn disks(s: &Snapshot, docker: Option<&Path>) -> Result<Value> {
@@ -228,4 +231,23 @@ pub fn disks(s: &Snapshot, docker: Option<&Path>) -> Result<Value> {
         "docker_export": docker.map(|_|usage),
         "notice": "Engine totals are independent of host images. Never remove an image based on file size."
     }))
+}
+
+#[test]
+fn history_never_publishes_partial_records_or_overwrites_existing_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("rilldisk-42.json");
+    assert!(
+        publish_history(&dest, |file| {
+            file.write_all(b"{")?;
+            assert!(!dest.exists());
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    publish_history(&dest, |file| file.write_all(b"{}")).unwrap();
+    assert!(publish_history(&dest, |file| file.write_all(b"other")).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"{}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

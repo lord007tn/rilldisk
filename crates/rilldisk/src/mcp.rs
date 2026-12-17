@@ -54,16 +54,16 @@ struct InventoryInput {
 }
 
 impl CompletedScan {
-    fn insight_report(&self) -> Result<rilldisk_core::ReclaimReport, ErrorData> {
+    fn insight_report(
+        &self,
+    ) -> Result<(rilldisk_core::ReclaimReport, rilldisk_core::cleanup::Guard), ErrorData> {
         let discovery = self
             .reclaim
             .get_or_init(|| ReclaimDiscovery::new(&self.snapshot));
         let mut report = discovery.clone().into_report(crate::now_ms());
-        report.exclude_protected(
-            &rilldisk_core::protect::Protected::load()
-                .map_err(|_| invalid("Cannot read protected paths"))?,
-        );
-        Ok(report)
+        let guard = rilldisk_core::insights::planning_guard(&mut report)
+            .map_err(|_| invalid("Cannot read protected paths"))?;
+        Ok((report, guard))
     }
 }
 
@@ -430,13 +430,13 @@ impl DiskServer {
         let completed = self.completed_scan(input.scan_id).await?;
         let value = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let report = completed.insight_report()?;
+            let (report, guard) = completed.insight_report()?;
             let plan = rilldisk_core::insights::propose(
                 &completed.snapshot,
                 &report,
                 input.recover_bytes,
                 input.idle_days.unwrap_or(14),
-                &rilldisk_core::cleanup::Guard::system(),
+                &guard,
             );
             let offset = input.offset.unwrap_or(0);
             let entries: Vec<_> = plan
@@ -483,7 +483,7 @@ impl DiskServer {
         let completed = self.completed_scan(input.scan_id).await?;
         let value = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let report = completed.insight_report()?;
+            let (report, _) = completed.insight_report()?;
             let rows = rilldisk_core::insights::workspaces(&report);
             let offset = input.offset.unwrap_or(0);
             let page: Vec<_> = rows

@@ -7,6 +7,16 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Filter the report and build its guard from the same protected-path list.
+/// An unreadable list is a planning error, not a zero-byte proposal.
+pub fn planning_guard(report: &mut ReclaimReport) -> Result<Guard, String> {
+    let protected = crate::protect::Protected::load()?;
+    report.exclude_protected(&protected);
+    let mut guard = Guard::built_in();
+    guard.protect_user(&protected);
+    Ok(guard)
+}
+
 /// Only the first observed name carries allocation. Require all the others too.
 pub fn shared_selection(snapshot: &Snapshot, selected: &HashSet<usize>) -> u64 {
     if selected.is_empty() || !snapshot.summary.complete {
@@ -384,6 +394,12 @@ pub fn history(
     let mut slopes = Vec::new();
     for scan in previous.iter().chain([current]) {
         current.check_baseline(scan)?;
+        if points
+            .last()
+            .is_some_and(|p| p.started_unix_ms == scan.started_unix_ms)
+        {
+            return Err("Each scan must have a distinct timestamp");
+        }
         for earlier in &points {
             let elapsed = scan
                 .started_unix_ms

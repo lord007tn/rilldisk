@@ -260,7 +260,7 @@ rilldisk matches D:\code --min-size 100MB
 
 Repeat `--baseline` in chronological order for up to 64 regular JSON summaries
 (16 MiB combined). Use the same root and scan settings. Folder changes and total
-logical growth are relative to the oldest scan. The history includes all points.
+logical growth are relative to the oldest scan. Each scan must have a distinct timestamp.
 The forecast uses the median growth rate over pairs at least a day apart. It
 requires positive growth and a budget above the current size. Add
 `--fail-over-budget` to emit the report and exit with code 4 on an overrun.

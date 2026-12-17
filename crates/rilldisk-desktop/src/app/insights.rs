@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Action, CleanupView, Data, Kind, RillApp, Tab, style, t, w};
 use eframe::egui::{self, Frame, RichText, Ui};
-use rilldisk_core::{
-    cleanup::Guard,
-    insights::{self, Baseline, Proposal},
-};
+use rilldisk_core::insights::{self, Baseline, Proposal};
 use std::sync::{Arc, mpsc};
 
 struct PlanPreview {
@@ -62,8 +59,17 @@ fn card() -> Frame {
 }
 
 impl RillApp {
-    pub(crate) fn plan_pending(&self) -> bool {
-        self.insights.pending.is_some()
+    pub(crate) fn capture_plan_ready(&self) -> Result<bool, &str> {
+        if self.insights.pending.is_some() {
+            return Ok(false);
+        }
+        match self.insights.plan.as_ref() {
+            None => Err("No proposal was built"),
+            Some(Err(error)) => Err(error),
+            Some(Ok(p)) if !p.proposal.complete => Err("The scan was incomplete"),
+            Some(Ok(p)) if p.proposal.entries.is_empty() => Err("No eligible folders"),
+            Some(Ok(_)) => Ok(true),
+        }
     }
 
     pub(crate) fn review_plan(&mut self) {
@@ -73,6 +79,9 @@ impl RillApp {
         let Some(data) = &self.data else {
             return;
         };
+        if !plan.complete || plan.entries.is_empty() {
+            return;
+        }
         self.picked = plan
             .entries
             .iter()
@@ -99,7 +108,7 @@ impl RillApp {
         std::thread::spawn(move || {
             let preview = || -> PreviewResult {
                 let mut report = data.reclaim.clone();
-                let mut guard = Guard::system();
+                let mut guard = insights::planning_guard(&mut report)?;
                 let active = processes
                     .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
                     .transpose()

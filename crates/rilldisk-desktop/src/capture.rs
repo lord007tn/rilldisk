@@ -1062,12 +1062,21 @@ pub fn advance(app: &mut RillApp, ctx: &egui::Context) {
         }
         Step::Tab(tab) => app.tab = tab,
         Step::BuildPlan => app.build_plan(ctx),
-        Step::WaitPlan => {
-            if app.plan_pending() {
+        Step::WaitPlan => match app.capture_plan_ready() {
+            Ok(true) => {}
+            Ok(false) => {
                 app.tour = Some(tour);
                 return;
             }
-        }
+            Err(reason) => {
+                eprintln!("Cannot capture a storage selection: {reason}");
+                tour.recording = false;
+                tour.steps.clear();
+                tour.steps.push_back(Step::Quit);
+                app.tour = Some(tour);
+                return;
+            }
+        },
         Step::ReviewPlan => app.review_plan(),
         Step::Highlight(on) => app.highlight = on,
         Step::Search(text) => {
