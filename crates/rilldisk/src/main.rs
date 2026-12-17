@@ -31,7 +31,7 @@ const BASELINE_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Disk intelligence for Windows, Linux and macOS. Local, metadata-only, native Rust.",
+    about = "Disk intelligence for Windows, Linux and macOS. Local metadata scans in native Rust.",
     after_help = "AGPL-3.0-only. Source: https://github.com/lord007tn/rilldisk"
 )]
 struct Cli {
@@ -101,8 +101,12 @@ enum Command {
     Compare {
         #[command(flatten)]
         args: ScanArgs,
-        #[arg(long)]
-        baseline: PathBuf,
+        /// Repeat in chronological order for up to 64 private summaries.
+        #[arg(long, required = true)]
+        baseline: Vec<PathBuf>,
+        /// Exit with code 4 when the current logical size exceeds the budget.
+        #[arg(long, requires = "budget")]
+        fail_over_budget: bool,
         /// Optional maximum logical size of the scanned project.
         #[arg(long, value_parser = parse_size)]
         budget: Option<u64>,
@@ -115,6 +119,12 @@ enum Command {
         recover: u64,
         #[arg(long, default_value_t = 14)]
         idle_days: u64,
+        /// Recheck link counts for eligible files, including links outside the scan.
+        #[arg(long)]
+        verify_links: bool,
+        /// Exclude candidates containing running programs and their subfolders (Windows).
+        #[arg(long)]
+        check_processes: bool,
     },
     /// List worktrees and the generated folders inside each. Never removes anything.
     Workspaces {
@@ -122,6 +132,9 @@ enum Command {
         args: ScanArgs,
         #[arg(long)]
         git: bool,
+        /// Identify worktrees containing running programs (Windows).
+        #[arg(long)]
+        check_processes: bool,
     },
     /// Search by name and filters such as type:vm, size:>1GB and modified:<7d.
     Search {
@@ -130,6 +143,14 @@ enum Command {
         query: String,
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
         limit: u16,
+    },
+    /// Compare the primary contents of exactly two regular files. Never removes files.
+    VerifyPair {
+        left: PathBuf,
+        right: PathBuf,
+        /// Consent to read the contents of these two files.
+        #[arg(long, required = true)]
+        read_contents: bool,
     },
     /// Find matching names and file lengths. Contents are not verified.
     Matches {
@@ -329,31 +350,23 @@ async fn main() -> Result<ExitCode> {
             args,
             baseline,
             budget,
+            fail_over_budget,
         } => {
-            use std::io::Read;
-            let metadata = std::fs::symlink_metadata(&baseline)?;
-            anyhow::ensure!(metadata.is_file(), "Expected a regular baseline file");
-            let mut bytes = Vec::new();
-            std::fs::File::open(&baseline)?
-                .take(BASELINE_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            anyhow::ensure!(bytes.len() <= BASELINE_LIMIT, "Baseline exceeds 16 MiB");
-            let old: Baseline = serde_json::from_slice(&bytes)?;
-            run(args, Hint::Stderr, |w, s| {
+            let previous = read_baselines(&baseline)?;
+            let old = &previous[0];
+            let mut exceeded = false;
+            let code = run(args, Hint::Stderr, |w, s| {
                 let new = Baseline::capture(s).map_err(anyhow::Error::msg)?;
-                let changes = new.changes(&old).map_err(anyhow::Error::msg)?;
+                let history =
+                    insights::history(&previous, &new, budget).map_err(anyhow::Error::msg)?;
+                let changes = new.changes(old).map_err(anyhow::Error::msg)?;
+                exceeded = budget.is_some_and(|b| new.logical_bytes > b);
                 let elapsed = new.started_unix_ms - old.started_unix_ms;
                 let growth = new.logical_bytes as i128 - old.logical_bytes as i128;
                 anyhow::ensure!(
                     growth >= i64::MIN as i128,
                     "Baseline size exceeds supported change range"
                 );
-                let rate =
-                    (elapsed >= 86_400_000).then(|| growth as f64 * 86_400_000.0 / elapsed as f64);
-                let forecast = budget
-                    .zip(rate)
-                    .filter(|(b, r)| *b > new.logical_bytes && *r > 0.0)
-                    .map(|(b, r)| (b - new.logical_bytes) as f64 / r);
                 writeln!(
                     w,
                     "{}",
@@ -365,13 +378,20 @@ async fn main() -> Result<ExitCode> {
                     "after_allocated_bytes":new.allocated_bytes,
                     "budget_bytes":budget,
                     "over_budget_bytes":budget.map(|b|new.logical_bytes.saturating_sub(b)),
-                    "linear_days_to_budget":forecast,
+                    "linear_days_to_budget":history.linear_days_to_budget,
+                    "median_bytes_per_day":history.median_bytes_per_day,
+                    "history":history.points,
                     "folders":changes
                     })
                 )?;
                 Ok(())
             })
-            .await
+            .await?;
+            Ok(if exceeded && fail_over_budget {
+                ExitCode::from(4)
+            } else {
+                code
+            })
         }
         Command::Search { args, query, limit } => run(args, Hint::Stderr, |w, s| {
             let filter = rilldisk_core::search::Filter::parse(&query, now_ms());
@@ -385,6 +405,16 @@ async fn main() -> Result<ExitCode> {
             Ok(())
         })
         .await,
+        Command::VerifyPair {
+            left,
+            right,
+            read_contents,
+        } => {
+            anyhow::ensure!(read_contents, "Pass --read-contents to compare files");
+            let result = rilldisk_core::comparison::verify_pair(&left, &right)?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Matches { args, min_size } => {
             run(args, Hint::Stderr, |w, s| {
                 let groups = insights::possible_duplicates(s, min_size)
@@ -408,16 +438,22 @@ async fn main() -> Result<ExitCode> {
             args,
             recover,
             idle_days,
+            verify_links,
+            check_processes,
         } => {
             run(args, Hint::Stderr, |w, s| {
-                let report = insight_report(s)?;
-                let plan = insights::propose(
-                    s,
-                    &report,
-                    recover,
-                    idle_days,
-                    &rilldisk_core::cleanup::Guard::system(),
-                );
+                let mut guard = rilldisk_core::cleanup::Guard::system();
+                let mut report = insight_report(s)?;
+                let activity = check_processes
+                    .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
+                    .transpose()?;
+                let (report, check) = if verify_links {
+                    let (report, check) = insights::check_plan_links(s, report, idle_days, &guard)?;
+                    (report, Some(check))
+                } else {
+                    (report, None)
+                };
+                let plan = insights::propose(s, &report, recover, idle_days, &guard);
                 let items: std::collections::HashMap<_, _> =
                     report.candidates.iter().map(|c| (c.entry_id, c)).collect();
                 let selected: Vec<_> = plan.entries.iter().map(|id| items[id]).collect();
@@ -426,6 +462,8 @@ async fn main() -> Result<ExitCode> {
                     "{}",
                     serde_json::json!({
                     "proposal":plan,
+                    "link_check":check,
+                    "process_check": activity,
                     "items":selected,
                     "notice":report.notice
                     })
@@ -434,12 +472,19 @@ async fn main() -> Result<ExitCode> {
             })
             .await
         }
-        Command::Workspaces { args, git } => {
+        Command::Workspaces {
+            args,
+            git,
+            check_processes,
+        } => {
             run(args, Hint::Stderr, |w, s| {
                 let mut report = insight_report(s)?;
                 if git {
                     report.inspect_git(now_ms(), rilldisk_core::git::DEFAULT_STALE_DAYS);
                 }
+                let activity = check_processes
+                    .then(|| rilldisk_core::activity::check(&mut report, None))
+                    .transpose()?;
                 writeln!(
                     w,
                     "{}",
@@ -447,6 +492,7 @@ async fn main() -> Result<ExitCode> {
                     "complete":report.scan_complete,
                     "protected_excluded":report.protected_excluded,
                     "ownership_checked":false,
+                    "process_check":activity,
                     "workspaces":insights::workspaces(&report)
                     })
                 )?;
@@ -648,13 +694,37 @@ async fn main() -> Result<ExitCode> {
     }
 }
 
-/// The `--protect` paths. Relative paths are refused rather than guessed.
+/// Keep the oldest folder breakdown and only the totals of subsequent scans.
+fn read_baselines(paths: &[PathBuf]) -> Result<Vec<rilldisk_core::insights::Baseline>> {
+    use std::io::Read;
+    anyhow::ensure!(
+        !paths.is_empty() && paths.len() <= rilldisk_core::insights::MAX_BASELINES,
+        "Choose between 1 and 64 baselines"
+    );
+    let mut remaining = BASELINE_LIMIT;
+    let mut series = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = rilldisk_core::comparison::open_regular(path)?;
+        let mut bytes = Vec::new();
+        file.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= remaining, "Combined baselines exceed 16 MiB");
+        remaining -= bytes.len();
+        let mut scan: rilldisk_core::insights::Baseline = serde_json::from_slice(&bytes)?;
+        if !series.is_empty() {
+            scan.folders.clear();
+        }
+        series.push(scan);
+    }
+    Ok(series)
+}
+
 fn insight_report(snapshot: &Snapshot) -> Result<ReclaimReport> {
     let mut report = ReclaimDiscovery::new(snapshot).into_report(now_ms());
     report.exclude_protected(&Protected::load().map_err(anyhow::Error::msg)?);
     Ok(report)
 }
 
+/// The `--protect` paths. Relative paths are refused rather than guessed.
 fn extra_protections(paths: &[PathBuf]) -> Result<Protected> {
     let mut protected = Protected::default();
     for path in paths {

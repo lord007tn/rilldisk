@@ -670,11 +670,7 @@ pub struct FolderId([u64; 3]);
 pub fn folder_identity(path: &Path) -> Option<FolderId> {
     #[cfg(windows)]
     {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
-            GetFileInformationByHandleEx,
-        };
+        use std::os::windows::fs::OpenOptionsExt;
         const FILE_READ_ATTRIBUTES: u32 = 0x80;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -684,34 +680,7 @@ pub fn folder_identity(path: &Path) -> Option<FolderId> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .ok()?;
-        let handle = file.as_raw_handle();
-        // SAFETY: `handle` is open for the duration of both calls and each buffer
-        // matches the size passed for its information class.
-        unsafe {
-            let mut info: FILE_ID_INFO = std::mem::zeroed();
-            if GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            ) != 0
-            {
-                let id = info.FileId.Identifier;
-                let low = u64::from_le_bytes(id[..8].try_into().ok()?);
-                let high = u64::from_le_bytes(id[8..].try_into().ok()?);
-                return Some(FolderId([info.VolumeSerialNumber, low, high]));
-            }
-            // Older systems: the 64-bit index, unique on NTFS.
-            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-            if GetFileInformationByHandle(handle, &mut info) == 0 {
-                return None;
-            }
-            Some(FolderId([
-                u64::from(info.dwVolumeSerialNumber),
-                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-                0,
-            ]))
-        }
+        windows_identity(&file)
     }
     #[cfg(unix)]
     {
@@ -723,6 +692,43 @@ pub fn folder_identity(path: &Path) -> Option<FolderId> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_identity(file: &std::fs::File) -> Option<FolderId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    // SAFETY: `handle` is open for the duration of both calls and each buffer
+    // matches the size passed for its information class.
+    unsafe {
+        let mut info: FILE_ID_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        ) != 0
+        {
+            let id = info.FileId.Identifier;
+            let low = u64::from_le_bytes(id[..8].try_into().ok()?);
+            let high = u64::from_le_bytes(id[8..].try_into().ok()?);
+            return Some(FolderId([info.VolumeSerialNumber, low, high]));
+        }
+        // Older systems: the 64-bit index, unique on NTFS.
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return None;
+        }
+        Some(FolderId([
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            0,
+        ]))
     }
 }
 

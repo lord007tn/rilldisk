@@ -45,6 +45,10 @@ fn card() -> Frame {
 }
 
 impl RillApp {
+    pub(crate) fn plan_pending(&self) -> bool {
+        self.insights.pending.is_some()
+    }
+
     pub(crate) fn review_plan(&mut self) {
         let Some(plan) = self.insights.plan.as_ref() else {
             return;

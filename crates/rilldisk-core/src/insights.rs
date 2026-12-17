@@ -120,6 +120,116 @@ pub fn propose(
     result
 }
 
+/// Extra metadata work for an explicit CLI request only. Limit it to the same
+/// non-overlapping candidates the planner can actually suggest, so re-ranking
+/// after the check can never introduce unchecked descendants.
+#[derive(Default, Serialize)]
+pub struct LinkCheck {
+    checked_files: u64,
+    additional_linked_files: u64,
+    excluded_allocation_bytes: u64,
+}
+
+pub fn check_plan_links(
+    snapshot: &Snapshot,
+    mut report: ReclaimReport,
+    idle_days: u64,
+    guard: &Guard,
+) -> std::io::Result<(ReclaimReport, LinkCheck)> {
+    let ids: HashSet<_> = propose(snapshot, &report, u64::MAX, idle_days, guard)
+        .entries
+        .into_iter()
+        .collect();
+    report.retain(|c| ids.contains(&c.entry_id));
+    let mut check = LinkCheck::default();
+    for c in &mut report.candidates {
+        let mut pending = vec![c.entry_id];
+        while let Some(id) = pending.pop() {
+            let e = &snapshot.entries[id];
+            match e.kind {
+                EntryKind::Directory => {
+                    let path = snapshot.path(id);
+                    if crate::simplify(path.canonicalize()?) != path {
+                        return Err(std::io::Error::other(
+                            "Folder changed during link check. Rescan first.",
+                        ));
+                    }
+                    pending.extend(snapshot.children(id).iter().map(|&i| i as usize));
+                }
+                EntryKind::File
+                    if !e.multiple_links && e.allocated_bytes.is_some_and(|b| b > 0) =>
+                {
+                    let path = snapshot.path(id);
+                    let count = file_links(&path, e).map_err(|err| {
+                        std::io::Error::new(
+                            err.kind(),
+                            format!("Cannot verify {}. {err}", path.display()),
+                        )
+                    })?;
+                    check.checked_files += 1;
+                    if count > 1 {
+                        let bytes = e.allocated_bytes.unwrap_or_default();
+                        c.exclusive_bytes = c.exclusive_bytes.saturating_sub(bytes);
+                        c.shared_bytes = c.shared_bytes.saturating_add(e.logical_bytes);
+                        check.additional_linked_files += 1;
+                        check.excluded_allocation_bytes =
+                            check.excluded_allocation_bytes.saturating_add(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    report.retain(|c| c.exclusive_bytes > 0);
+    Ok((report, check))
+}
+
+fn file_links(path: &std::path::Path, entry: &crate::Entry) -> std::io::Result<u64> {
+    use std::io;
+    #[cfg(windows)]
+    let (meta, count) = {
+        use std::os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        };
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("File became a reparse point"));
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file is open and info points to a writable structure.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        (meta, u64::from(info.nNumberOfLinks))
+    };
+    #[cfg(unix)]
+    let (meta, count) = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        let count = meta.nlink();
+        (meta, count)
+    };
+    if !meta.is_file()
+        || count == 0
+        || meta.len() != entry.logical_bytes
+        || crate::unix_ms(meta.modified()?) != entry.modified_unix_ms
+    {
+        return Err(io::Error::other(
+            "File changed during link check. Rescan first.",
+        ));
+    }
+    Ok(count)
+}
+
 #[derive(Debug, Serialize)]
 pub struct Workspace<'a> {
     pub worktree: &'a Candidate,
@@ -203,7 +313,7 @@ impl Baseline {
         })
     }
 
-    pub fn changes<'a>(&'a self, old: &'a Self) -> Result<Vec<Change<'a>>, &'static str> {
+    fn check_baseline(&self, old: &Self) -> Result<(), &'static str> {
         if old.version != self.version || old.root != self.root {
             return Err("Choose a matching root and baseline format");
         }
@@ -213,6 +323,11 @@ impl Baseline {
         if old.started_unix_ms > self.started_unix_ms {
             return Err("The baseline is newer than this scan");
         }
+        Ok(())
+    }
+
+    pub fn changes<'a>(&'a self, old: &'a Self) -> Result<Vec<Change<'a>>, &'static str> {
+        self.check_baseline(old)?;
         let mut rows = Vec::new();
         for (name, &after_bytes) in &self.folders {
             let before_bytes = old.folders.get(name).copied().unwrap_or(0);
@@ -236,6 +351,69 @@ impl Baseline {
         rows.sort_by_key(|c| std::cmp::Reverse(c.before_bytes.abs_diff(c.after_bytes)));
         Ok(rows)
     }
+}
+
+/// Compare a bounded series. A median over slopes spanning at least a day
+/// reduces the influence of a single anomalous scan; this is not a guarantee.
+#[derive(Serialize, Debug)]
+pub struct History {
+    pub points: Vec<Sample>,
+    pub median_bytes_per_day: Option<f64>,
+    pub linear_days_to_budget: Option<f64>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Sample {
+    pub started_unix_ms: u64,
+    pub logical_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+    pub over_budget_bytes: Option<u64>,
+}
+
+pub const MAX_BASELINES: usize = 64;
+
+pub fn history(
+    previous: &[Baseline],
+    current: &Baseline,
+    budget: Option<u64>,
+) -> Result<History, &'static str> {
+    if previous.is_empty() || previous.len() > MAX_BASELINES {
+        return Err("Choose between 1 and 64 baselines");
+    }
+    let mut points = Vec::<Sample>::with_capacity(previous.len() + 1);
+    let mut slopes = Vec::new();
+    for scan in previous.iter().chain([current]) {
+        current.check_baseline(scan)?;
+        for earlier in &points {
+            let elapsed = scan
+                .started_unix_ms
+                .checked_sub(earlier.started_unix_ms)
+                .ok_or("Baselines must be oldest first")?;
+            if elapsed >= 86_400_000 {
+                let change = scan.logical_bytes as i128 - earlier.logical_bytes as i128;
+                slopes.push(change as f64 * 86_400_000.0 / elapsed as f64);
+            }
+        }
+        points.push(Sample {
+            started_unix_ms: scan.started_unix_ms,
+            logical_bytes: scan.logical_bytes,
+            allocated_bytes: scan.allocated_bytes,
+            over_budget_bytes: budget.map(|b| scan.logical_bytes.saturating_sub(b)),
+        });
+    }
+    slopes.sort_unstable_by(f64::total_cmp);
+    let middle = slopes.len() / 2;
+    let rate =
+        (!slopes.is_empty()).then(|| (slopes[middle] + slopes[(slopes.len() - 1) / 2]) / 2.0);
+    let forecast = budget
+        .zip(rate)
+        .filter(|(b, r)| *b > current.logical_bytes && *r > 0.0)
+        .map(|(b, r)| (b - current.logical_bytes) as f64 / r);
+    Ok(History {
+        points,
+        median_bytes_per_day: rate,
+        linear_days_to_budget: forecast,
+    })
 }
 
 /// Metadata matches are leads for manual review, never deletion candidates.

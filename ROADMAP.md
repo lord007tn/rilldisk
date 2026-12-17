@@ -8,12 +8,12 @@ cleanup flow. [Scope and privacy](docs/proposals/storage-insights.md)
 | Area | Available in this branch | Next validation or capability |
 | --- | --- | --- |
 | Space goal | Additional bytes, minimum idle age, preview and shortfall | Compare rebuild costs and offer plans by risk |
-| Accounting | Shared allocation across selected names, available space before and after | Verify external link counts on each backend and test quotas |
-| Workspaces | Git ignored-item checks and generated-folder review | Explicit active-owner signals and a verified recovery workflow |
-| History | In-memory desktop baseline, CLI import and export, two-scan MCP comparison | Durable opt-in local history, retention and change attribution |
-| Budgets | CLI logical budget and a two-point trend | Forecast calibration, opt-in alerts and per-project policies |
+| Accounting | Selection accounting, CLI link count verification, available space before and after | Extend verification to desktop and test quotas |
+| Workspaces | Git ignored-item checks, generated-folder review and Windows CLI executable detection | Editor and agent ownership and a verified recovery workflow |
+| History | In-memory desktop baseline, CLI multi-scan history from explicit files, two-scan MCP comparison | Durable opt-in local history, retention and change attribution |
+| Budgets | CLI logical budget, exit code and median growth forecast | Forecast calibration, opt-in alerts and per-project policies |
 | Exploration | Search by size, age, folder, extension and common file groups | Accessible filters, localization and application-level views |
-| Duplicate discovery | Review names and sizes | Opt-in verified content comparison |
+| Duplicate discovery | Review names and sizes, explicitly compare the contents of two selected files | Accessible desktop review |
 | Virtual disks | Find common image formats with type:vm | Distinguish host allocation from guest usage and protect mounted data |
 | Performance | Bounded top results for search | Journal recovery tests, high-entry-count profiling and incremental refresh |
 | Distribution | Native installers and portable packages | Signing, package channels and platform verification |

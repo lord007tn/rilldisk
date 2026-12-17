@@ -92,9 +92,10 @@ pub enum Step {
     /// Tick the largest candidates of a category in Clean up.
     Pick(Category, usize),
     Settings(bool),
-    /// Clean up: "Select all safe".
     BuildPlan,
+    WaitPlan,
     ReviewPlan,
+    /// Clean up: "Select all safe".
     SelectSafe,
     /// Clean up: open the confirmation dialog for the ticked folders.
     Confirm(CleanupMode),
@@ -437,6 +438,7 @@ impl Tour {
                 Tab(View::Insights),
                 Wait(18),
                 BuildPlan,
+                WaitPlan,
                 Wait(30),
                 Shot("storage-plan"),
                 ReviewPlan,
@@ -1060,6 +1062,12 @@ pub fn advance(app: &mut RillApp, ctx: &egui::Context) {
         }
         Step::Tab(tab) => app.tab = tab,
         Step::BuildPlan => app.build_plan(ctx),
+        Step::WaitPlan => {
+            if app.plan_pending() {
+                app.tour = Some(tour);
+                return;
+            }
+        }
         Step::ReviewPlan => app.review_plan(),
         Step::Highlight(on) => app.highlight = on,
         Step::Search(text) => {

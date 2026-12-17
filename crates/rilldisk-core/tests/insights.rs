@@ -122,3 +122,83 @@ fn search_limits_keep_the_largest_files_in_order() {
         [8, 5]
     );
 }
+
+#[test]
+fn history_checks_all_samples_and_limits_the_influence_of_a_spike() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = Baseline::capture(&snapshot(temp.path())).unwrap();
+    let point = |day, bytes| Baseline {
+        started_unix_ms: day * 86_400_000_u64,
+        logical_bytes: bytes,
+        ..base.clone()
+    };
+    let mut days = [
+        point(0_u64, 100),
+        point(1, 110),
+        point(2, 1000),
+        point(3, 130),
+    ];
+    let current = point(4, 140);
+    let series = insights::history(&days, &current, Some(200)).unwrap();
+    assert_eq!(series.median_bytes_per_day, Some(10.0));
+    assert_eq!(series.linear_days_to_budget, Some(6.0));
+    assert_eq!(series.points[2].over_budget_bytes, Some(800));
+    assert_eq!(series.points[4].over_budget_bytes, Some(0));
+    assert!(insights::history(&[], &current, None).is_err());
+    days.swap(1, 2);
+    assert!(insights::history(&days, &current, None).is_err());
+    days.swap(1, 2);
+    days[2].complete = false;
+    assert!(insights::history(&days, &current, None).is_err());
+    assert!(rilldisk_core::comparison::open_regular(temp.path()).is_err());
+}
+
+#[test]
+fn link_verification_refuses_a_changed_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("project/target")).unwrap();
+    fs::write(root.join("project/Cargo.toml"), "[package]").unwrap();
+    let output = root.join("project/target/program");
+    fs::write(&output, vec![7; 65536]).unwrap();
+    let s = snapshot(root);
+    let report = find_reclaimable(&s, s.summary.started_unix_ms as u64 + 86_400_000);
+    fs::write(&output, b"changed").unwrap();
+    assert!(insights::check_plan_links(&s, report, 0, &Guard::built_in()).is_err());
+}
+
+#[test]
+fn plans_never_infer_idle_age_from_a_partial_set_of_timestamps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("project/target")).unwrap();
+    fs::write(root.join("project/Cargo.toml"), "[package]").unwrap();
+    for name in ["a", "b"] {
+        fs::write(root.join("project/target").join(name), vec![1; 8192]).unwrap();
+    }
+    let mut s = snapshot(root);
+    let now = s.summary.started_unix_ms as u64 + 90 * 86_400_000;
+    let guard = Guard::built_in();
+    assert_eq!(
+        insights::propose(&s, &find_reclaimable(&s, now), 1, 14, &guard)
+            .entries
+            .len(),
+        1
+    );
+    for name in ["a", "b"] {
+        let id = s
+            .entries
+            .iter()
+            .find(|e| e.name.as_ref() == std::ffi::OsStr::new(name))
+            .unwrap()
+            .id;
+        s.entries[id].modified_unix_ms = None;
+        let report = find_reclaimable(&s, now);
+        assert_eq!(report.candidates[0].idle_days, None);
+        assert!(
+            insights::propose(&s, &report, 1, 0, &guard)
+                .entries
+                .is_empty()
+        );
+    }
+}

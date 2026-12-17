@@ -164,8 +164,8 @@ Exact commands and safeguards: [docs/proposals/git-inspection.md](docs/proposals
 
 Candidates are recognised from names and marker files (`target` beside
 `Cargo.toml`, a `.git` *file*, `pyvenv.cfg`), never by reading file contents.
-**SIZE** is what the folder holds; **FREES** is what removing it frees on disk:
-allocated space, without files hard-linked elsewhere in the scan (pnpm and Cargo
+**SIZE** is what the folder holds. **FREES** estimates the on-disk allocation that might be released,
+excluding files hard-linked elsewhere in the scan (pnpm and Cargo
 hard-link a lot, and sparse or compressed files take less than their length, so
 the two can differ greatly; scan the whole drive for the most accurate figure).
 The desktop's Size / On disk switch changes the size figures; what removal frees
@@ -243,21 +243,41 @@ scanned folder and keep them private. They contain root and folder names.
 ```powershell
 rilldisk baseline D:\code -o D:\before.json
 rilldisk compare D:\code --baseline D:\before.json --budget 100GB
-rilldisk plan D:\code --recover 5GB --idle-days 30
+rilldisk plan D:\code --recover 5GB --idle-days 30 --verify-links --check-processes
 rilldisk workspaces D:\code --git
 rilldisk search D:\code "type:vm size:>1GB"
 rilldisk matches D:\code --min-size 100MB
 ```
 
-Compare reports changes in top-level folder lengths and the total logical size
-change including root files. A linear budget forecast requires two complete
-scans at least a day apart and positive growth. Use the same scan settings.
-Import accepts a regular JSON baseline up to 16 MiB.
+Repeat `--baseline` in chronological order for up to 64 regular JSON summaries
+(16 MiB combined). Use the same root and scan settings. Folder changes and total
+logical growth are relative to the oldest scan. The history includes all points.
+The forecast uses the median growth rate over pairs at least a day apart. It
+requires positive growth and a budget above the current size. Add
+`--fail-over-budget` to emit the report and exit with code 4 on an overrun.
+
+`plan --verify-links` checks file metadata again for eligible folders. This
+costs more time but excludes allocation with links outside the scan. It stops
+on a failed check. On Windows, `plan --check-processes` also excludes folders
+and whole worktrees with running executables inside them. Use
+`workspaces --check-processes` for the affected entry IDs and count of
+uninspected processes. Programs installed elsewhere can still use the files.
+These checks apply to the requested CLI report only.
+
 Search also works in the app. Combine plain text with `folder:Downloads`,
 `modified:<7d`, `size:>100MB` and `type:pdf`. The groups `type:video`,
 `type:model` and `type:vm` match common extensions. Matches finds files
 with identical names and lengths, excluding observed hard links. Contents
 can differ. Never remove a file on this evidence alone.
+
+To check one pair, explicitly authorize reading both files. This separate
+command reports whether both names refer to the same file and whether their
+primary contents match. It never removes a file. It does not compare metadata,
+alternate streams or permissions. [Scope and limits](docs/proposals/storage-insights.md).
+
+```powershell
+rilldisk verify-pair D:\first\archive.zip D:\second\archive.zip --read-contents
+```
 
 ## CLI
 
@@ -274,7 +294,9 @@ must be new; existing files are never overwritten.
 ## Privacy and network
 
 * **Read:** file and folder names, sizes, dates and attributes. The scanner never opens
-  file contents. The CLI comparison command reads the supplied baseline.
+  file contents. CLI `compare` reads the supplied baselines. `verify-pair`
+  reads only the two explicitly chosen files with `--read-contents`.
+  On Windows `--check-processes` queries executable locations locally.
   The Git check runs your `git`, which reads repository
   metadata and compares working files as `git status` always does.
 * **Network:** only the update check (GitHub release feed), which you can turn off.

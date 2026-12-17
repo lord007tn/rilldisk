@@ -43,7 +43,7 @@ struct Job {
 struct CompletedScan {
     snapshot: Snapshot,
     reclaim: OnceLock<ReclaimDiscovery>,
-    previous: Option<rilldisk_core::insights::Baseline>,
+    previous: Result<rilldisk_core::insights::Baseline, &'static str>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -204,15 +204,13 @@ impl DiskServer {
         let options = self.options.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let previous = previous.and_then(|last| {
-                    let s = &last.snapshot;
-                    if s.summary.complete && s.summary.root == rilldisk_core::simplify(path.clone())
-                    {
-                        rilldisk_core::insights::Baseline::capture(s).ok()
-                    } else {
-                        None
-                    }
-                });
+                let previous = previous
+                    .filter(|last| {
+                        last.snapshot.summary.complete
+                            && last.snapshot.summary.root == rilldisk_core::simplify(path.clone())
+                    })
+                    .ok_or("Use two consecutive complete scans of the same root")
+                    .and_then(|last| rilldisk_core::insights::Baseline::capture(&last.snapshot));
                 scan(&path, options, control).map(|snapshot| (snapshot, previous))
             })
             .await;
@@ -392,7 +390,7 @@ impl DiskServer {
             let old = completed
                 .previous
                 .as_ref()
-                .ok_or_else(|| invalid("Use two consecutive complete scans of the same root"))?;
+                .map_err(|reason| invalid(*reason))?;
             let current =
                 rilldisk_core::insights::Baseline::capture(&completed.snapshot).map_err(invalid)?;
             let rows = current.changes(old).map_err(invalid)?;

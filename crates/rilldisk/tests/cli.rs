@@ -287,6 +287,22 @@ fn storage_insights_round_trip_with_synthetic_data() {
     assert_eq!(change["folders"][0]["name"], "project");
     assert_eq!(change["over_budget_bytes"], 65545);
     assert!(change["linear_days_to_budget"].is_null());
+    let middle = temp.path().join("middle.json");
+    fs::write(&middle, serde_json::to_vec(&run("baseline", &[])).unwrap()).unwrap();
+    let over = Command::new(env!("CARGO_BIN_EXE_rilldisk"))
+        .arg("compare")
+        .arg(&root)
+        .arg("--baseline")
+        .arg(&baseline)
+        .arg("--baseline")
+        .arg(&middle)
+        .args(["--budget", "32KB", "--fail-over-budget"])
+        .output()
+        .unwrap();
+    assert_eq!(over.status.code(), Some(4));
+    let trend: serde_json::Value = serde_json::from_slice(&over.stdout).unwrap();
+    assert_eq!(trend["history"].as_array().unwrap().len(), 3);
+    assert_eq!(trend["history"][2]["over_budget_bytes"], 65545);
     let matches = run("matches", &["--min-size", "1KB"]);
     assert_eq!(matches["content_verified"], false);
     assert_eq!(matches["groups"][0].as_array().unwrap().len(), 2);
@@ -296,4 +312,108 @@ fn storage_insights_round_trip_with_synthetic_data() {
     assert_eq!(plan["items"].as_array().unwrap().len(), 1);
     assert_eq!(plan["items"][0]["category"], "build_output");
     assert!(project.join("target/build").exists());
+    fs::hard_link(project.join("target/build"), temp.path().join("outside")).unwrap();
+    let checked = run(
+        "plan",
+        &["--recover", "1MB", "--idle-days", "0", "--verify-links"],
+    );
+    assert_eq!(checked["link_check"]["additional_linked_files"], 1);
+    assert_eq!(
+        checked["link_check"]["excluded_allocation_bytes"],
+        plan["proposal"]["estimated_bytes"]
+    );
+    assert_eq!(checked["proposal"]["estimated_bytes"], 0);
+    assert!(checked["items"].as_array().unwrap().is_empty());
+    assert!(temp.path().join("outside").exists());
+}
+
+#[test]
+fn compare_only_the_requested_pair_with_explicit_consent() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    let link = temp.path().join("another name");
+    let mut bytes = vec![7; 65537];
+    fs::write(&a, &bytes).unwrap();
+    fs::write(&b, &bytes).unwrap();
+    fs::hard_link(&a, &link).unwrap();
+    let run = |right: &std::path::Path, consent: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rilldisk"));
+        cmd.arg("verify-pair").arg(&a).arg(right);
+        if consent {
+            cmd.arg("--read-contents");
+        }
+        cmd.output().unwrap()
+    };
+    let check = |right: &std::path::Path, equal, same| {
+        let output = run(right, true);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["same_file"], same);
+        assert_eq!(result["equal_contents"], equal);
+    };
+    assert!(!run(&b, false).status.success());
+    assert!(!run(temp.path(), true).status.success());
+    check(&b, true, false);
+    check(&link, true, true);
+    bytes[65536] = 9;
+    fs::write(&b, &bytes).unwrap();
+    check(&b, false, false);
+    fs::write(&b, b"short").unwrap();
+    check(&b, false, false);
+    #[cfg(unix)]
+    {
+        let symlink = temp.path().join("redirect");
+        std::os::unix::fs::symlink(&a, &symlink).unwrap();
+        assert!(!run(&symlink, true).status.success());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn running_executable_protects_its_worktree_including_sibling_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let tree = root.join("workspace");
+    fs::create_dir_all(tree.join("target")).unwrap();
+    fs::write(tree.join(".git"), "gitdir: elsewhere").unwrap();
+    fs::write(tree.join("Cargo.toml"), "[package]").unwrap();
+    fs::write(tree.join("target/build"), vec![2; 65536]).unwrap();
+    let exe = tree.join("tool.exe");
+    fs::copy(env!("CARGO_BIN_EXE_rilldisk"), &exe).unwrap();
+    let run = |cmd: &str, args: &[&str]| {
+        let out = Command::new(&exe)
+            .arg(cmd)
+            .arg(&root)
+            .args(args)
+            .env("LOCALAPPDATA", temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let listed = run("workspaces", &["--check-processes"]);
+    let wt = &listed["workspaces"][0]["worktree"];
+    assert_eq!(wt["category"], "git_worktree");
+    assert_eq!(
+        listed["process_check"]["running_in_candidates"][0],
+        wt["entry_id"]
+    );
+    assert!(wt["suggested_action"].as_str().unwrap().contains("running"));
+    let plan = run("plan", &["--recover", "1MB", "--idle-days", "0"]);
+    assert_eq!(plan["items"].as_array().unwrap().len(), 1);
+    let guarded = run(
+        "plan",
+        &["--recover", "1MB", "--idle-days", "0", "--check-processes"],
+    );
+    assert!(guarded["items"].as_array().unwrap().is_empty());
+    assert_eq!(guarded["proposal"]["estimated_bytes"], 0);
 }

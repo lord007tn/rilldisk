@@ -139,6 +139,23 @@ def main():
             diff = tool("compare_scans", {"scan_id": refreshed})
             assert diff["after_bytes"] - diff["before_bytes"] == 4096, diff
             assert diff["folders"] == [{"name": "nested", "before_bytes": 8192, "after_bytes": 12288}], diff
+            if sys.platform.startswith("linux"):
+                # A previous scan can be complete but unsuitable for a JSON baseline.
+                bad_name = os.fsencode(root) + b"/bad-\xff"
+                os.mkdir(bad_name)
+                for attempt in range(2):
+                    if attempt:
+                        os.rmdir(bad_name)
+                    current = tool("start_scan", {"path": str(root)})["scan_id"]
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        status = tool("scan_status", {"scan_id": current})
+                        if status["status"] != "running":
+                            break
+                        time.sleep(0.01)
+                    assert status["status"] == "complete", status
+                failed = send("tools/call", {"name": "compare_scans", "arguments": {"scan_id": current}})
+                assert "Folder name is not Unicode" in json.dumps(failed), failed
             for index in range(3000):
                 (root / f"cancel-{index:04}").mkdir()
             for _ in range(5):

@@ -55,7 +55,9 @@ pub fn available_space(path: &std::path::Path) -> Option<u64> {
     u64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).ok()
 }
 
+pub mod activity;
 pub mod cleanup;
+pub mod comparison;
 pub mod git;
 pub mod insights;
 mod live;
