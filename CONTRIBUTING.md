@@ -18,7 +18,20 @@ GIF frames. Never capture a real home folder for public media.
 Reclaim rules must stay metadata-only and conservative: prefer a marker file next
 to the folder over a name alone, add a false-positive case to
 `crates/rilldisk-core/tests/reclaim.rs`, and give every rule a concrete suggested
-action.
+action. Use the [storage rule form](.github/ISSUE_TEMPLATE/reclaim-rule.yml)
+to share a synthetic example and counterexample. New rules ship through
+reviewed Rust changes. The app never fetches rules from issues.
+
+For a repeatable planning check, run
+`py -3.14 scripts/measure_plan.py target/debug/rilldisk.exe` on Windows
+or `python3 scripts/measure_plan.py target/debug/rilldisk` on Unix.
+The temporary filesystem must support hard links. Four synthetic projects
+each hold a 1 MiB file. Only the old build output should be selected.
+The others are recent, hard-linked outside the scan, or missing a project
+marker. Every run checks the generated plan. Timing includes process startup,
+scanning, link verification and JSON parsing. Files were just created, so
+the first run is not a cold-cache measurement. The script never runs
+cleanup. Observed recovery stays unknown.
 
 Explain any meaningful AI assistance and verify the resulting behavior. UI
 changes need screenshots and interaction recordings when relevant. CLI/MCP-only

@@ -14,6 +14,7 @@ leave behind, with a CLI and an MCP server built on the same engine.
 [![CI](https://github.com/lord007tn/rilldisk/actions/workflows/ci.yml/badge.svg)](https://github.com/lord007tn/rilldisk/actions/workflows/ci.yml)
 
 [Download](https://github.com/lord007tn/rilldisk/releases/latest) ·
+[Plan a cleanup](#plan-and-compare) ·
 [Git worktrees](#git-worktrees) ·
 [Clean up safely](#clean-up-safely) ·
 [AI assistants](#ai-assistants-mcp) ·
@@ -30,6 +31,9 @@ repositories, Git's own verdicts. Frames play at a fixed rate, not in real time.
 
 ## What it does
 
+* **Plans around a space goal.** Ask for room for your next build, see which
+  idle folders could help, and review any shortfall before touching files.
+  [Watch the six-second example](docs/media/storage-plan.mp4).
 * **Shows where space went.** A GPU-drawn treemap and a sunburst, a folder list,
   the largest files and space by file type. Right-click any folder or file to show
   it in Explorer (Finder, or your file manager), copy its path or scan just that folder.

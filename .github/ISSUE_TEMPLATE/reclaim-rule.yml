@@ -1,0 +1,39 @@
+name: Suggest a storage rule
+description: Help RillDisk recognize a generated folder or explain a storage risk.
+title: "[Rule] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use invented paths and names. Do not attach personal inventories, screenshots of real folders, credentials or logs.
+        Describe a rule that can work from names and filesystem metadata alone.
+  - type: input
+    id: tool
+    attributes:
+      label: Application, version and operating system
+      placeholder: Example build tool 2.0 on Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: match
+    attributes:
+      label: Small synthetic folder tree that should match
+      description: Include the marker that distinguishes generated files from ordinary folders.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: counterexample
+    attributes:
+      label: Similar folder that must stay untouched
+      description: Show a case with the same name and user-created files, a missing marker, or a shared store.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: recovery
+    attributes:
+      label: How someone can recover or rebuild these files
+      description: Include a vendor reference if available. Mention offline use, unique content, downloads, shared links and applications that must close. Write unknown where needed.
+    validations:
+      required: true

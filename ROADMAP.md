@@ -22,7 +22,35 @@ Track the time to the first useful plan, how often a goal is reached, the
 observed change in available space and later regrowth in reproducible fixtures.
 Keep concurrent writes, incomplete scans and recoverable Trash separate.
 An archived workspace must pass a test restore before it counts as recoverable.
-No automatic data collection is required.
+No automatic data collection is required. Run the [synthetic planning
+check](CONTRIBUTING.md) to exercise a shortfall and three common exclusions.
+
+## Product experiments
+
+These are proposed tests. No user outcomes, sales or release dates are assumed.
+
+* **First use.** Give developers and non-developers the same synthetic disk
+  and a goal larger than the available candidates. Record time to a reviewed
+  plan, abandoned steps and whether participants can explain the shortfall.
+  Repeat with keyboard-only navigation, at 200% scaling and with mixed Arabic
+  and English filenames. Treat a mistaken belief that Trash already released
+  space as a failure to explain the result.
+* **Workspace recovery.** Test a locked, dirty linked worktree with ignored
+  notes and a detached commit. Require a restore to a separate directory with
+  matching Git state, files and links before offering hibernation. Leave the
+  original intact throughout rehearsal.
+* **Trust and distribution.** Verify the installer, signature, upgrade, rollback
+  and portable build on a clean Windows account. Track which step prevented
+  first use. Publish package-manager instructions only for packages tested
+  through that channel.
+* **Community.** Collect synthetic counterexamples through the storage rule
+  form. Require a marker, rebuild guidance and a false-positive regression
+  before a rule can enter planning.
+* **Support and funding.** Test demand for managed rollout and support with
+  teams already using the local CLI. Ask for a concrete deployment requirement
+  and a pilot commitment. Keep local scanning, verified accounting, privacy
+  safeguards and recovery available to individual users. No pricing or paid
+  service has been introduced.
 
 ## Phase 1 — disk data for people and tools
 
