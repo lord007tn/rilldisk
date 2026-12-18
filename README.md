@@ -34,7 +34,7 @@ repositories, Git's own verdicts. Frames play at a fixed rate, not in real time.
 
 * **Plans around a space goal.** Ask for room for your next build, see which
   idle folders could help, and review any shortfall before touching files.
-  [Watch the six-second example](docs/media/storage-plan.mp4).
+  [Watch the Windows demo](docs/media/storage-plan.mp4).
 * **Shows where space went.** A GPU-drawn treemap and a sunburst, a folder list,
   the largest files and space by file type. Right-click any folder or file to show
   it in Explorer (Finder, or your file manager), copy its path or scan just that folder.
@@ -231,20 +231,31 @@ you decide. See [docs/MCP.md](docs/MCP.md).
 
 ## Plan and compare
 
-After scanning, open **Plan & compare**. Enter the additional space you want to
-recover and the minimum idle time. Choose **Caches only** to leave build outputs
-and installed dependencies alone. **Verify hard links** and the Windows
-**Check running programs** option add local checks to the preview. These
-checks can take longer. Clean up still shows the original scan estimates.
-Build a plan, review the folders in Clean up,
-then confirm or cancel. Nothing is removed by building a plan. Partial scans
-cannot produce one. **Remember this scan** keeps a summary in memory for
-comparison with later scans of the same folder until you forget it or quit.
+After scanning, open **Plan & compare** and choose a tool.
+
+* **Plan** — Enter your recovery goal and minimum idle time. Under **More
+  options**, choose **Caches only** to skip build outputs and dependencies.
+  **Verify hard links** and **Check running programs** (Windows) add local
+  checks. Choose **Build plan** for an estimate. Incomplete scans cannot
+  produce a plan.
+* **Compare** — Choose **Remember this scan**, then **Rescan and compare** to
+  see the largest changes in top-level folders. The baseline lasts until
+  you forget it or close RillDisk.
+* **Duplicates** — Find matching names and sizes, then choose a pair before
+  allowing RillDisk to read their contents.
+* **Workspaces** — Inspect Git status and expand generated folders to review
+  them separately from the worktree.
+
+Use **Edit plan** to change the goal or **Review folders** to see the
+selection in Clean up. If you already selected folders, **Replace selection
+& review** replaces your picks. Clean up shows the original scan estimates.
+Files stay in place until you confirm removal.
 
 ![Plan showing a shortfall on a synthetic drive](docs/media/storage-plan.png)
 
 [Watch a plan go to review](docs/media/storage-plan.mp4) ·
-[Workspace footprints](docs/media/storage-workspaces.png)
+[Cleanup review at the minimum window size](docs/media/storage-selection.png) ·
+[Workspace sizes and Git status](docs/media/storage-workspaces.png)
 
 The CLI emits JSON for these read-only commands. Save baselines outside the
 scanned folder and keep them private. They contain root and folder names.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Action, CleanupView, Data, Kind, RillApp, Tab, style, t, w};
-use eframe::egui::{self, Frame, RichText, Ui};
+use crate::icons::{self, Icon};
+use eframe::egui::{self, Align, Align2, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
 use rilldisk_core::insights::{self, Baseline, Proposal};
 use std::sync::{Arc, mpsc};
 
@@ -12,7 +13,16 @@ struct PlanPreview {
 
 type PreviewResult = Result<PlanPreview, String>;
 
-pub(super) struct Panel {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Tool {
+    Plan,
+    Compare,
+    Duplicates,
+    Workspaces,
+}
+
+pub(crate) struct Panel {
+    pub(crate) tool: Tool,
     duplicates: Duplicates,
     goal_mb: u64,
     idle_days: u64,
@@ -22,12 +32,13 @@ pub(super) struct Panel {
     plan: Option<PreviewResult>,
     pending: Option<mpsc::Receiver<PreviewResult>>,
     baseline: Option<Baseline>,
-    comparison: Option<Result<Vec<String>, String>>,
+    comparison: Option<Result<Vec<FolderChange>, String>>,
 }
 
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            tool: Tool::Plan,
             duplicates: Duplicates::default(),
             goal_mb: 1024,
             idle_days: 14,
@@ -51,11 +62,35 @@ impl Panel {
     }
 }
 
-fn card() -> Frame {
-    Frame::new()
-        .fill(t().card)
-        .corner_radius(14)
-        .inner_margin(18)
+struct FolderChange {
+    name: String,
+    before: u64,
+    after: u64,
+}
+
+fn plan_button(ui: &mut Ui, icon: Icon, text: &str) -> bool {
+    let button = w::button(ui, Kind::Primary, Some(icon), text);
+    ui.data_mut(|data| data.insert_temp(egui::Id::unique("plan-button"), button.rect.center()));
+    button.clicked()
+}
+
+fn numeric_field(ui: &mut Ui, label: &str, value: &mut u64, max: u64, unit: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let label_id = ui.label(RichText::new(label).color(t().dim)).id;
+        egui::Frame::new()
+            .fill(t().field)
+            .corner_radius(8)
+            .inner_margin(4)
+            .show(ui, |ui| {
+                ui.add_sized(
+                    [132.0, 30.0],
+                    egui::DragValue::new(value).range(1..=max).suffix(unit),
+                )
+                .labelled_by(label_id)
+                .on_hover_text("Click to type or drag to adjust");
+            });
+    });
 }
 
 impl RillApp {
@@ -121,12 +156,15 @@ impl RillApp {
                         .map_err(|e| e.to_string())?
                         .0;
                 }
-                let proposal = insights::propose(&data.snapshot, &report, goal, idle, &guard);
-                let amounts = report
+                let mut proposal = insights::propose(&data.snapshot, &report, goal, idle, &guard);
+                let amounts: std::collections::HashMap<_, _> = report
                     .candidates
                     .iter()
                     .map(|c| (c.entry_id, c.exclusive_bytes))
                     .collect();
+                proposal
+                    .entries
+                    .sort_by_key(|id| std::cmp::Reverse(amounts[id]));
                 Ok(PlanPreview {
                     proposal,
                     amounts,
@@ -157,160 +195,325 @@ impl RillApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        let panel = &mut self.insights;
+        ui.horizontal(|ui| {
+            let title = match panel.tool {
+                Tool::Plan => "Space planner",
+                Tool::Compare => "Scan comparison",
+                Tool::Duplicates => "Possible duplicates",
+                Tool::Workspaces => "Git workspaces",
+            };
+            ui.label(RichText::new(title).font(style::semibold(21.0)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                w::segmented(
+                    ui,
+                    &mut panel.tool,
+                    &[
+                        (Tool::Plan, Some(Icon::Rings), "Plan"),
+                        (Tool::Compare, Some(Icon::Refresh), "Compare"),
+                        (Tool::Duplicates, Some(Icon::Copy), "Duplicates"),
+                        (Tool::Workspaces, Some(Icon::Code), "Workspaces"),
+                    ],
+                    "Choose a storage tool",
+                );
+            });
+        });
+        ui.add_space(12.0);
+        let tool = panel.tool;
         egui::ScrollArea::vertical()
-            .id_salt("insights")
+            .id_salt(("insights", tool))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
-                self.goal_card(ui, data, &mut actions);
-                self.compare_card(ui, data);
-                self.insights.duplicates.show(ui, data);
-                self.workspace_card(ui, data, &mut actions);
+                match tool {
+                    Tool::Plan => self.planner(ui, data, &mut actions),
+                    Tool::Compare => self.compare_card(ui, data, &mut actions),
+                    Tool::Duplicates => self.insights.duplicates.show(ui, data),
+                    Tool::Workspaces => self.workspace_card(ui, data, &mut actions),
+                }
             });
         actions
     }
 
-    fn goal_card(&mut self, ui: &mut Ui, data: &Data, actions: &mut Vec<Action>) {
+    fn planner(&mut self, ui: &mut Ui, data: &Data, actions: &mut Vec<Action>) {
         let th = t();
-        let summary = &data.snapshot.summary;
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("Make room")
-                    .font(style::semibold(22.0))
-                    .color(th.text),
+        if !data.snapshot.summary.complete {
+            ui.colored_label(
+                th.warn,
+                "Scan incomplete. Resolve missing folders and rescan before planning.",
             );
-            ui.horizontal_wrapped(|ui|{
-                let mut changed=ui.checkbox(&mut self.insights.caches_only,"Caches only").on_hover_text("Exclude build output and installed dependencies.").changed();
-                changed |= ui.checkbox(&mut self.insights.verify_links,"Verify hard links").on_hover_text("Check eligible files for links outside this scan. This can take longer.").changed();
-                #[cfg(windows)]
-                {changed |= ui.checkbox(&mut self.insights.check_processes,"Check running programs").on_hover_text("Check executable locations locally. Editors and terminals installed elsewhere can still use a project.").changed();}
-                if changed{self.insights.plan=None;self.insights.pending=None;}
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Recover");
-                let goal = ui
-                    .add(
-                        egui::DragValue::new(&mut self.insights.goal_mb)
-                            .range(1..=1_000_000_000)
-                            .suffix(" MB"),
-                    )
-                    .changed();
-                ui.label("from folders idle for at least");
-                let age = ui
-                    .add(
-                        egui::DragValue::new(&mut self.insights.idle_days)
-                            .range(1..=3650)
-                            .suffix(" days"),
-                    )
-                    .changed();
-                if goal || age {
-                    self.insights.pending = None;
-                    self.insights.plan = None;
-                }
-                if self.insights.pending.is_some() {
-                    ui.spinner();
-                } else if summary.complete
-                    && w::button(ui, Kind::Primary, None, "Build plan").clicked()
-                {
-                    self.build_plan(ui.ctx());
-                }
-            });
-            if !summary.complete {
-                ui.colored_label(
-                    th.warn,
-                    "Scan incomplete. Resolve missing folders and rescan before planning.",
-                );
+            return;
+        }
+        if let Some(Ok(preview)) = &self.insights.plan {
+            if self.plan_details(ui, data, preview, actions) {
+                self.insights.plan = None;
             }
-            match &self.insights.plan {
-                Some(Ok(preview))=>self.plan_details(ui,data,preview,actions),
-                Some(Err(e))=>{ui.colored_label(th.warn,format!("Plan unavailable. {e}"));},
-                None=>{}
+            return;
+        }
+
+        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.columns(2, |columns| {
+            self.plan_form(&mut columns[0]);
+            let ui = &mut columns[1];
+            ui.add_space(12.0);
+            w::section_label(ui, "Folders found before planning");
+            let mut counts = std::collections::BTreeMap::new();
+            for c in &data.reclaim.candidates {
+                if c.safety != rilldisk_core::Safety::Review {
+                    *counts.entry(c.category).or_insert(0_u64) += 1;
+                }
+            }
+            if counts.is_empty() {
+                ui.colored_label(th.dim, "No rebuildable folders or caches found.");
+            }
+            for (kind, count) in counts {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(
+                        ui.painter(),
+                        rect,
+                        super::category_kind_icon(kind),
+                        th.accent,
+                    );
+                    ui.label(super::category_title(kind));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(style::count(count)).font(style::semibold(14.0)));
+                    });
+                });
             }
         });
     }
 
+    fn plan_form(&mut self, ui: &mut Ui) {
+        let th = t();
+        let panel = &mut self.insights;
+        let mut build = false;
+        w::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("How much space do you need?").font(style::semibold(18.0)));
+            ui.colored_label(th.dim, "Preview rebuildable folders and caches. You decide what to remove.");
+            ui.add_space(6.0);
+            ui.add_enabled_ui(panel.pending.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    numeric_field(ui, "Recovery goal", &mut panel.goal_mb, 1_000_000_000, " MB");
+                    numeric_field(ui, "Idle for at least", &mut panel.idle_days, 3650, " days");
+                });
+                ui.add_space(8.0);
+                let selected = [panel.caches_only, panel.verify_links, panel.check_processes]
+                    .into_iter()
+                    .filter(|&active| active)
+                    .count();
+                let title = if selected == 0 {
+                    "More options".to_string()
+                } else {
+                    format!("More options  ·  {selected} enabled")
+                };
+                egui::CollapsingHeader::new(title).id_salt("plan-options").show(ui, |ui| {
+                    ui.checkbox(&mut panel.caches_only, "Caches only")
+                        .on_hover_text("Exclude build output and installed dependencies.");
+                    ui.checkbox(&mut panel.verify_links, "Verify hard links")
+                        .on_hover_text("Check for links outside this scan. This can take longer.");
+                    #[cfg(windows)]
+                    ui.checkbox(&mut panel.check_processes, "Check running programs")
+                        .on_hover_text("Check executable locations locally. Editors and terminals elsewhere can still use a project.");
+                });
+            });
+            if let Some(Err(e)) = &panel.plan {
+                ui.colored_label(th.warn, format!("Plan unavailable. {e}"));
+            }
+            ui.add_space(6.0);
+            if panel.pending.is_some() {
+                ui.horizontal(|ui| { ui.spinner(); ui.label("Checking folders…"); });
+            } else {
+                build = plan_button(ui, Icon::Rings, "Build plan");
+            }
+        });
+        if build {
+            self.build_plan(ui.ctx());
+        }
+    }
+
+    /// True when the user wants to edit the settings.
     fn plan_details(
         &self,
         ui: &mut Ui,
         data: &Data,
         preview: &PlanPreview,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         let plan = &preview.proposal;
         let th = t();
-        let fraction = (plan.estimated_bytes as f64 / plan.requested_bytes as f64).min(1.0) as f32;
-        ui.add(
-            egui::ProgressBar::new(fraction)
-                .fill(th.accent)
-                .desired_height(8.0),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} estimated  ·  {}",
-                    style::bytes(plan.estimated_bytes),
-                    style::plural(plan.entries.len() as u64, "folder")
-                ))
-                .font(style::semibold(17.0)),
-            );
-            if plan.shortfall_bytes > 0 {
-                ui.colored_label(
-                    th.warn,
-                    format!("{} short", style::bytes(plan.shortfall_bytes)),
-                );
+        let mut edit = false;
+        w::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let fraction = (plan.estimated_bytes as f64 / plan.requested_bytes as f64).min(1.0);
+                let (ring, _) = ui.allocate_exact_size(vec2(76.0, 76.0), Sense::hover());
+                w::donut(ui.painter(), ring.center(), 33.0, 7.0, fraction as f32, th.accent);
+                let percent = if plan.shortfall_bytes > 0 { (fraction * 100.0).floor().min(99.0) } else { 100.0 };
+                ui.painter().text(ring.center(), Align2::CENTER_CENTER, format!("{percent:.0}%"), style::semibold(16.0), th.text);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.colored_label(th.dim, format!("Estimated recovery  ·  {} goal", style::bytes(plan.requested_bytes)));
+                    ui.label(RichText::new(style::bytes(plan.estimated_bytes)).font(style::semibold(28.0)));
+                    if plan.shortfall_bytes > 0 {
+                        ui.colored_label(th.warn, format!("{} short of your goal", style::bytes(plan.shortfall_bytes)));
+                    } else {
+                        ui.colored_label(th.good, "Estimated goal reached");
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if !plan.entries.is_empty() {
+                        let label = if self.picked.is_empty() { "Review folders" } else { "Replace selection & review" };
+                        if plan_button(ui, Icon::Eye, label) {
+                            actions.push(Action::ReviewPlan);
+                        }
+                    }
+                    edit = w::button(ui, Kind::Ghost, Some(Icon::Gear), "Edit plan").clicked();
+                });
+            });
+            if let Some(active) = &preview.processes {
+                ui.label(format!("{} folders with running programs · {} processes could not be inspected",
+                    active.running_in_candidates.len(), active.uninspected_processes));
             }
-            if !plan.entries.is_empty()
-                && w::button(ui, Kind::Soft, None, "Replace selection & review").clicked()
-            {
-                actions.push(Action::ReviewPlan);
+            if self.insights.verify_links {
+                ui.label("This plan excludes external hard links. Clean up shows the original scan estimates.");
+            }
+            if plan.shared_selection_bytes > 0 {
+                ui.label(format!("{} shared across selected links excluded from goal.", style::bytes(plan.shared_selection_bytes)));
+            }
+            if plan.protected_excluded > 0 {
+                ui.colored_label(th.dim, format!("{} protected folders excluded", plan.protected_excluded));
             }
         });
-        if let Some(active) = &preview.processes {
-            ui.label(format!(
-                "{} folders with running programs · {} processes could not be inspected",
-                active.running_in_candidates.len(),
-                active.uninspected_processes
-            ));
+        if plan.entries.is_empty() {
+            ui.label("No eligible folders. Edit the idle period or options to try again.");
+            return edit;
         }
-        if self.insights.verify_links {
-            ui.label("This plan excludes external hard links. Clean up shows the original scan estimates.");
-        }
-        if plan.shared_selection_bytes > 0 {
-            ui.label(format!(
-                "{} shared across selected links excluded from goal.",
-                style::bytes(plan.shared_selection_bytes)
-            ));
-        }
-        for id in plan.entries.iter().take(5) {
-            let c = &data.reclaim.candidates[data.candidate_of[id]];
-            ui.horizontal(|ui| {
-                ui.colored_label(th.accent, style::bytes(preview.amounts[id]));
-                ui.label(c.label);
-                ui.add(
-                    egui::Label::new(RichText::new(c.path.display().to_string()).color(th.dim))
-                        .truncate(),
-                )
-                .on_hover_text(&c.reason);
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} suggested",
+                    style::plural(plan.entries.len() as u64, "folder")
+                ))
+                .font(style::semibold(16.0)),
+            );
+            ui.colored_label(
+                th.dim,
+                format!(
+                    "Idle for at least {}",
+                    style::plural(self.insights.idle_days, "day")
+                ),
+            );
+            if self.insights.caches_only {
+                w::chip(ui, "Caches only", th.info);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                w::section_label(ui, "Estimate on disk");
             });
-        }
+        });
         ui.colored_label(
             th.dim,
             "Check active projects before confirming. Other links and Trash can retain space.",
         );
+        let largest = preview.amounts[&plan.entries[0]].max(1);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for id in &plan.entries {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let c = &data.reclaim.candidates[data.candidate_of[id]];
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Label,
+                    true,
+                    format!(
+                        "{} · {} · {}",
+                        c.label,
+                        c.path.display(),
+                        style::bytes(preview.amounts[id])
+                    ),
+                )
+            });
+            let p = ui.painter();
+            let y = rect.center().y;
+            let left = rect.left() + 14.0;
+            let right = rect.right() - 14.0;
+            let amount = preview.amounts[id];
+            p.rect_filled(
+                rect,
+                9,
+                if response.hovered() {
+                    th.hover
+                } else {
+                    th.card
+                },
+            );
+            icons::paint(
+                p,
+                Rect::from_center_size(pos2(left + 8.0, y), vec2(16.0, 16.0)),
+                super::category_icon(c),
+                th.accent,
+            );
+            let name = left + 28.0;
+            let path = name + (rect.width() * 0.23).clamp(170.0, 245.0);
+            let bar = Rect::from_center_size(pos2(right - 133.0, y), vec2(94.0, 5.0));
+            let label = w::fit(
+                p,
+                c.label.to_string(),
+                style::semibold(13.0),
+                th.text,
+                path - name - 12.0,
+            );
+            p.galley(pos2(name, y - label.size().y / 2.0), label, th.text);
+            let relative = c
+                .path
+                .strip_prefix(&data.snapshot.summary.root)
+                .unwrap_or(&c.path);
+            let line = w::fit(
+                p,
+                relative.display().to_string(),
+                style::regular(12.5),
+                th.dim,
+                bar.left() - path - 18.0,
+            );
+            p.galley(pos2(path, y - line.size().y / 2.0), line, th.dim);
+            w::progress(p, bar, amount as f32 / largest as f32, th.accent);
+            p.text(
+                pos2(right, y),
+                Align2::RIGHT_CENTER,
+                style::bytes(amount),
+                style::semibold(13.0),
+                th.text,
+            );
+            response.on_hover_text(format!("{}\n{}", c.path.display(), c.reason));
+        }
+        edit
     }
 
-    fn compare_card(&mut self, ui: &mut Ui, data: &Data) {
+    fn compare_card(&mut self, ui: &mut Ui, data: &Data, actions: &mut Vec<Action>) {
         let th = t();
         let summary = &data.snapshot.summary;
-        card().show(ui, |ui| {
+        w::card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            if self.insights.baseline.is_none() {
+                ui.label(RichText::new("What changed since your last scan?").font(style::semibold(18.0)));
+                ui.colored_label(th.dim, "Remember this scan, then rescan to compare folder sizes. Closing RillDisk clears the baseline.");
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("What changed?").font(style::semibold(17.0)));
+                if !summary.complete {
+                    ui.colored_label(th.warn, "Complete the scan before saving a baseline.");
+                }
                 if summary.complete
                     && w::button(
                         ui,
-                        Kind::Soft,
-                        None,
+                        if self.insights.baseline.is_some() { Kind::Soft } else { Kind::Primary },
+                        Some(Icon::Copy),
                         if self.insights.baseline.is_some() {
                             "Replace baseline"
                         } else {
@@ -348,31 +551,32 @@ impl RillApp {
                             .iter()
                             .take(25)
                             .map(|c| {
-                                format!(
-                                    "{}    {} → {}",
-                                    c.name,
-                                    style::bytes(c.before_bytes),
-                                    style::bytes(c.after_bytes)
-                                )
+                                FolderChange { name: c.name.into(), before: c.before_bytes, after: c.after_bytes }
                             })
                             .collect())
                     });
                     if let Ok(rows) = results {
                         if rows.is_empty() {
                             ui.label("No top-level folder size changes.");
-                        }
-                        for row in rows {
-                            ui.label(row.as_str());
+                        } else {
+                            w::section_label(ui, "Largest changes by logical size · up to 25 folders");
+                            for row in rows {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([ui.available_width()-320.0,26.0], egui::Label::new(&row.name).truncate().halign(Align::Min)).on_hover_text(&row.name);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (sign,color) = if row.after > row.before { ("+", th.warn) } else { ("−", th.good) };
+                                        ui.add_sized([96.0,26.0], egui::Label::new(RichText::new(format!("{sign}{}", style::bytes(row.before.abs_diff(row.after)))).color(color)).halign(Align::Max));
+                                        ui.label(format!("{}   →   {}",style::bytes(row.before),style::bytes(row.after)));
+                                    });
+                                });
+                            }
                         }
                     }
-                } else {
-                    ui.label("Rescan the same folder to see the largest changes.");
                 }
-            } else {
-                ui.colored_label(
-                    th.dim,
-                    "Compare top-level folders on rescan. Closing RillDisk clears the baseline.",
-                );
+                if self.running.is_none() && old.root == summary.root.to_string_lossy()
+                    && w::button(ui, Kind::Primary, Some(Icon::Refresh), "Rescan and compare").clicked() {
+                    actions.push(Action::Scan(summary.root.display().to_string()));
+                }
             }
             if let Some(Err(error)) = &self.insights.comparison {
                 ui.colored_label(th.warn, error);
@@ -383,47 +587,101 @@ impl RillApp {
     fn workspace_card(&mut self, ui: &mut Ui, data: &Data, actions: &mut Vec<Action>) {
         let th = t();
         let rows = insights::workspaces(&data.reclaim);
-        if !rows.is_empty() {
-            card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Workspace footprints").font(style::semibold(17.0)));
-                ui.colored_label(
-                    th.dim,
-                    "Verify who is using each workspace before cleaning it.",
-                );
-                for row in rows {
-                    let c = row.worktree;
-                    ui.horizontal_wrapped(|ui| {
-                        if w::button(ui, Kind::Soft, None, &data.snapshot.name(c.entry_id))
-                            .on_hover_text(c.path.display().to_string())
-                            .clicked()
-                        {
-                            actions.push(Action::Explore(c.entry_id));
-                        }
-                        if let Some(agent) = c.agent {
-                            ui.label(agent);
-                        }
-                        ui.label(format!(
-                            "{} logical  ·  {} generated (est.)",
-                            style::bytes(c.logical_bytes),
-                            style::bytes(row.generated_exclusive_bytes)
-                        ));
-                        if let Some(view) = self.git_view(c) {
-                            let (_, color) = super::worktrees::chip(&view);
-                            match view {
-                                super::worktrees::GitView::Ready(r) => {
-                                    ui.colored_label(color, r.verdict.label())
-                                        .on_hover_text(r.summary);
-                                }
-                                super::worktrees::GitView::Pending => {
-                                    ui.spinner();
-                                }
-                            }
+        if rows.is_empty() {
+            ui.colored_label(th.dim, "No linked Git worktrees found in this scan.");
+            return;
+        }
+        ui.colored_label(th.dim, "Open a workspace to explore it. Check who is using it before selecting generated folders.");
+        for row in rows {
+            let c = row.worktree;
+            ui.push_id(c.entry_id, |ui| {
+                w::card_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let path = c.path.display().to_string();
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width() - 308.0;
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 46.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.horizontal(|ui| {
+                                    let name = data.snapshot.name(c.entry_id);
+                                    let open = ui
+                                        .scope(|ui| {
+                                            ui.set_max_width(width - 206.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(name)
+                                                        .font(style::semibold(15.0))
+                                                        .color(th.accent),
+                                                )
+                                                .sense(Sense::click())
+                                                .truncate(),
+                                            )
+                                        })
+                                        .inner
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(&path);
+                                    if open.clicked() {
+                                        actions.push(Action::Explore(c.entry_id));
+                                    }
+                                    if let Some(view) = self.git_view(c) {
+                                        let (_, color) = super::worktrees::chip(&view);
+                                        match view {
+                                            super::worktrees::GitView::Ready(r) => {
+                                                w::chip(ui, r.verdict.label(), color)
+                                                    .on_hover_text(r.summary);
+                                            }
+                                            super::worktrees::GitView::Pending => {
+                                                ui.spinner();
+                                            }
+                                        }
+                                    }
+                                });
+                                let subtitle = if let Some(agent) = c.agent {
+                                    format!("{agent}  ·  {path}")
+                                } else {
+                                    path.clone()
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(subtitle).color(th.dim))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&path);
+                            },
+                        );
+                        for (label, size) in [
+                            ("Logical size", c.logical_bytes),
+                            ("Generated estimate", row.generated_exclusive_bytes),
+                        ] {
+                            ui.allocate_ui_with_layout(
+                                vec2(140.0, 46.0),
+                                Layout::top_down(Align::Max),
+                                |ui| {
+                                    ui.set_width(140.0);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.label(
+                                        RichText::new(label)
+                                            .font(style::regular(12.0))
+                                            .color(th.dim),
+                                    );
+                                    ui.label(
+                                        RichText::new(style::bytes(size))
+                                            .font(style::semibold(16.0)),
+                                    );
+                                },
+                            );
                         }
                     });
                     if !row.generated.is_empty() {
-                        ui.push_id(c.entry_id, |ui| {
-                            ui.collapsing("Review generated folders", |ui| {
+                        ui.collapsing(
+                            format!(
+                                "Review {}",
+                                style::plural(row.generated.len() as u64, "generated folder")
+                            ),
+                            |ui| {
                                 for folder in &row.generated {
                                     ui.horizontal_wrapped(|ui| {
                                         let id = data.candidate_of[&folder.entry_id];
@@ -446,10 +704,10 @@ impl RillApp {
                                     self.category_filter = None;
                                     actions.push(Action::Tab(Tab::Cleanup));
                                 }
-                            });
-                        });
+                            },
+                        );
                     }
-                }
+                });
             });
         }
     }
@@ -465,16 +723,47 @@ struct Duplicates {
     message: Option<String>,
 }
 
+fn page_control(ui: &mut Ui, label: &str, index: &mut usize, first: usize, count: usize) -> bool {
+    let before = *index;
+    let label = ui.label(label);
+    if ui
+        .add_enabled(*index > first, egui::Button::new("‹"))
+        .on_hover_text("Previous")
+        .clicked()
+    {
+        *index -= 1;
+    }
+    let mut number = *index + 1;
+    if ui
+        .add(egui::DragValue::new(&mut number).range((first + 1)..=count))
+        .labelled_by(label.id)
+        .changed()
+    {
+        *index = number - 1;
+    }
+    ui.label(format!("of {count}"));
+    if ui
+        .add_enabled(*index + 1 < count, egui::Button::new("›"))
+        .on_hover_text("Next")
+        .clicked()
+    {
+        *index += 1;
+    }
+    *index != before
+}
+
 impl Duplicates {
     fn show(&mut self, ui: &mut Ui, data: &Data) {
         let th = t();
-        card().show(ui, |ui| {
+        w::card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Possible duplicates").font(style::semibold(17.0)));
+                if self.groups.is_none() {
+                    ui.label(RichText::new("Match files by name and size").font(style::semibold(18.0)));
+                }
                 if self.groups.is_none()
                     && self.finding.is_none()
-                    && w::button(ui, Kind::Soft, None, "Find matching names and sizes").clicked()
+                    && w::button(ui, Kind::Primary, Some(Icon::Search), "Find matches").clicked()
                 {
                     let snapshot = data.snapshot.clone();
                     let ctx = ui.ctx().clone();
@@ -508,7 +797,7 @@ impl Duplicates {
                     th.dim,
                     self.message
                         .as_deref()
-                        .unwrap_or("Files of at least 10 MB. Finding matches uses metadata only."),
+                        .unwrap_or("Looks for files of 10 MB or more. File contents stay unread until you choose a pair to compare."),
                 );
                 return;
             };
@@ -519,34 +808,29 @@ impl Duplicates {
             let snapshot = &data.snapshot;
             ui.add_enabled_ui(self.reading.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Group");
-                    let mut group = self.group + 1;
-                    if ui
-                        .add(egui::DragValue::new(&mut group).range(1..=groups.len()))
-                        .changed()
-                    {
-                        self.group = group - 1;
+                    if page_control(ui, "Group", &mut self.group, 0, groups.len()) {
                         self.other = 1;
                         self.message = None;
                     }
-                    ui.label(format!("of {}  ·  compare file 1 with", groups.len()));
-                    let mut other = self.other + 1;
                     let count = groups[self.group].len();
-                    if ui
-                        .add(egui::DragValue::new(&mut other).range(2..=count))
-                        .changed()
-                    {
-                        self.other = other - 1;
+                    if count > 2 && page_control(ui, "Compare file 1 with", &mut self.other, 1, count) {
                         self.message = None;
                     }
-                    ui.label(format!("of {count}"));
                 });
             });
             let ids = &groups[self.group];
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(snapshot.name(ids[0])).font(style::semibold(17.0)));
+                ui.colored_label(th.dim, format!("{} files  ·  {} each", ids.len(), style::bytes(snapshot.entries[ids[0]].logical_bytes)));
+            });
             let left = snapshot.path(ids[0]);
             let right = snapshot.path(ids[self.other]);
-            ui.label(left.display().to_string());
-            ui.label(right.display().to_string());
+            for (number, path) in [(1, &left), (self.other + 1, &right)] {
+                ui.horizontal_wrapped(|ui| {
+                    w::chip(ui, &format!("File {number}"), th.info);
+                    ui.label(path.display().to_string());
+                });
+            }
             if let Some(rx) = &self.reading {
                 match rx.try_recv() {
                     Ok(result) => {
@@ -569,7 +853,7 @@ impl Duplicates {
                         ui.spinner();
                     }
                 }
-            } else if w::button(ui, Kind::Soft, None, "Read and compare these two files").clicked()
+            } else if w::button(ui, Kind::Primary, Some(Icon::Eye), "Read and compare these two files").clicked()
             {
                 let ctx = ui.ctx().clone();
                 let (tx, rx) = mpsc::channel();

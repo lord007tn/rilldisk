@@ -44,6 +44,7 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<Icon>, text: &str) -> Respon
     let pad = if text.is_empty() { 7.0 } else { 14.0 };
     let size = vec2(galley.size().x + icon_w + pad * 2.0, 32.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
@@ -89,6 +90,14 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<Icon>, text: &str) -> Respon
         };
         let p = ui.painter();
         p.rect_filled(rect, 9, fill);
+        if response.has_focus() {
+            p.rect_stroke(
+                rect.expand(2.0),
+                10,
+                Stroke::new(1.5, th.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
         let mut x = rect.left() + pad;
         if let Some(icon) = icon {
             icons::paint(
@@ -159,6 +168,17 @@ pub fn segmented<T: PartialEq + Copy>(
         let id = ui.scope_id().with(("segment", label));
         let hit = ui.interact(seg, id, Sense::click());
         let active = *value == *option;
+        hit.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, *label)
+        });
+        if hit.has_focus() {
+            p.rect_stroke(
+                seg.expand(1.0),
+                9,
+                Stroke::new(1.5, th.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
         if active {
             p.rect_filled(
                 seg.translate(vec2(0.0, 1.0)),
@@ -222,7 +242,18 @@ pub fn tabs(
             let size = vec2(galley.size().x + 26.0 + badge_w, 32.0);
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
             let is_active = i == active;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), is_active, label)
+            });
             let p = ui.painter();
+            if response.has_focus() {
+                p.rect_stroke(
+                    rect.expand(1.0),
+                    11,
+                    Stroke::new(1.5, th.accent),
+                    egui::StrokeKind::Outside,
+                );
+            }
             if is_active {
                 p.rect_filled(rect, 10, th.card);
             } else if response.hovered() {

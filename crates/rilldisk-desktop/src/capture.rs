@@ -36,6 +36,7 @@ pub enum Target {
     LiveRoot,
     /// The folder panel's control for hidden levels.
     MoreLevels,
+    PlanButton,
     Parent,
 }
 
@@ -92,6 +93,7 @@ pub enum Step {
     /// Tick the largest candidates of a category in Clean up.
     Pick(Category, usize),
     Settings(bool),
+    Tool(crate::app::insights::Tool),
     BuildPlan,
     WaitPlan,
     ReviewPlan,
@@ -478,6 +480,53 @@ impl Tour {
         )
     }
 
+    /// Exercise both plan actions with ordinary pointer input. No cleanup is run.
+    pub fn plan(dir: PathBuf) -> Self {
+        use crate::app::insights::Tool as Page;
+        use Step::*;
+        use Target::PlanButton;
+        Self::with_steps(
+            dir,
+            vec![
+                WaitData,
+                Tab(View::Insights),
+                WaitGit,
+                PointerAway,
+                Wait(8),
+                Shot("storage-setup"),
+                Record(true),
+                Wait(12),
+                Move(PlanButton, 22),
+                Click(PlanButton),
+                Wait(5),
+                WaitPlan,
+                PointerAway,
+                Wait(8),
+                Shot("storage-plan"),
+                Wait(30),
+                Move(PlanButton, 24),
+                Click(PlanButton),
+                Wait(8),
+                PointerAway,
+                Wait(12),
+                Shot("storage-selection"),
+                Wait(14),
+                Record(false),
+                Tab(View::Insights),
+                Tool(Page::Workspaces),
+                Wait(8),
+                Shot("storage-workspaces"),
+                Tool(Page::Compare),
+                Wait(6),
+                Shot("storage-compare"),
+                Tool(Page::Duplicates),
+                Wait(6),
+                Shot("storage-duplicates"),
+                Quit,
+            ],
+        )
+    }
+
     /// No steps: an app driven by tests, which must not touch the network.
     #[cfg(test)]
     pub fn idle(dir: PathBuf) -> Self {
@@ -794,6 +843,9 @@ fn position(app: &RillApp, ctx: &egui::Context, target: Target) -> Option<Pos2> 
         }
         Target::LiveRoot => hit(ctx, nav::CRUMB_HITS, 0),
         Target::MoreLevels => hit(ctx, nav::PANEL_HITS, nav::MORE_LEVELS),
+        Target::PlanButton => {
+            ctx.data(|d| d.get_temp::<egui::Pos2>(egui::Id::unique("plan-button")))
+        }
         Target::Parent => ctx
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(nav::PARENT_BUTTON)))
             .map(|rect| rect.center()),
@@ -1061,6 +1113,7 @@ pub fn advance(app: &mut RillApp, ctx: &egui::Context) {
             }
         }
         Step::Tab(tab) => app.tab = tab,
+        Step::Tool(tool) => app.insights.tool = tool,
         Step::BuildPlan => app.build_plan(ctx),
         Step::WaitPlan => match app.capture_plan_ready() {
             Ok(true) => {}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-mod insights;
+pub(crate) mod insights;
 pub(crate) mod nav;
 mod scope;
 mod settings_page;
@@ -216,7 +216,7 @@ pub struct RillApp {
     pub cleanup_view: CleanupView,
     pub category_filter: Option<Category>,
     pub picked: HashSet<usize>,
-    insights: insights::Panel,
+    pub(super) insights: insights::Panel,
     pub highlight: bool,
     /// Message, time shown, and whether it confirms something that worked.
     toast: Option<(String, f64, bool)>,
@@ -2688,7 +2688,7 @@ impl RillApp {
 
         // ------------------------------------------------ summary and switch
         let head = ui.available_rect_before_wrap();
-        let narrow = head.width() < 860.0;
+        let narrow = head.width() < 760.0;
         let head = Rect::from_min_size(
             head.min,
             vec2(head.width(), if narrow { 136.0 } else { 100.0 }),
@@ -2704,10 +2704,9 @@ impl RillApp {
             pos2(big.right() + 12.0, big.bottom() - 8.0),
             Align2::LEFT_BOTTOM,
             match view {
-                CleanupView::Safe => {
-                    format!("in rebuildable files and caches, {}", estimate_word(known))
-                }
-                CleanupView::Review => format!("to check first, {}", estimate_word(known)),
+                CleanupView::Safe if known => "estimated in rebuildable folders",
+                CleanupView::Review if known => "estimated in folders to review",
+                _ => "rough estimate using file sizes",
             },
             style::regular(13.0),
             th.dim,
@@ -2715,34 +2714,25 @@ impl RillApp {
         let folders = listed_in(view, None).count() as u64;
         let mut caption = match view {
             CleanupView::Safe => format!(
-                "{} that tools rebuild or re-download when needed. Tick what should go; nothing moves to the {} until you confirm.",
+                "{} can be rebuilt or downloaded again. Confirm before moving to the {}.",
                 style::plural(folders, "folder"),
                 rilldisk_core::CleanupMode::trash_name()
             ),
             CleanupView::Review => format!(
-                "{} that may hold unique work, such as worktrees with changes. Check each one; none is ticked for you.",
+                "{} may contain unique work. Review each folder before selecting it.",
                 style::plural(folders, "folder"),
             ),
         };
         let shared: u64 = outer(view).map(|c| c.shared_bytes).sum();
         if shared > 0 {
             caption.push_str(&format!(
-                " {} more is hard-linked elsewhere (pnpm, Cargo) and stays until every link is gone.",
+                " {} stays on disk until all hard links are removed.",
                 style::bytes(shared)
             ));
         }
-        let caption_w = if narrow {
-            inner.width()
-        } else {
-            inner.width() - 420.0
-        };
-        let galley = p.layout(
-            caption,
-            style::regular(12.0),
-            th.faint,
-            caption_w.max(200.0),
-        );
-        p.galley(inner.left_top() + vec2(0.0, 44.0), galley, th.faint);
+        let caption_w = inner.width();
+        let galley = p.layout(caption, style::regular(12.0), th.dim, caption_w.max(200.0));
+        p.galley(inner.left_top() + vec2(0.0, 42.0), galley, th.dim);
         let switch_rect = if narrow {
             Rect::from_min_max(pos2(inner.left(), inner.bottom() - 32.0), inner.max)
         } else {
@@ -2882,18 +2872,15 @@ impl RillApp {
             }
         }
         let list_rect = ui.available_rect_before_wrap();
+        let footer = if self.picked.is_empty() { 0.0 } else { 76.0 };
         egui::ScrollArea::vertical()
             .id_salt(("cleanup", view))
+            .max_height((list_rect.height() - footer).max(0.0))
             .auto_shrink(false)
-            .show_rows(ui, 64.0, rows.len() + 1, |ui, range| {
+            .show_rows(ui, 64.0, rows.len(), |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for index in range {
-                    let Some(row) = rows.get(index) else {
-                        // Room for the floating plan bar.
-                        ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-                        continue;
-                    };
-                    match row {
+                    match &rows[index] {
                         Row::Group(cat, n, bytes) => {
                             let members: Vec<usize> = safe
                                 .iter()
@@ -3066,11 +3053,11 @@ impl RillApp {
         let path = w::fit(
             p,
             c.path.display().to_string(),
-            style::mono(11.5),
-            th.faint,
+            style::regular(12.0),
+            th.dim,
             text_w - (path_x - text_x),
         );
-        p.galley(pos2(path_x, card.top() + 34.0), path, th.faint);
+        p.galley(pos2(path_x, card.top() + 34.0), path, th.dim);
         let size = frees(c);
         p.text(
             pos2(card.right() - 16.0, card.top() + 12.0),
@@ -3166,7 +3153,7 @@ impl RillApp {
         actions
     }
 
-    /// Floating bar summarising ticked folders, with a copyable plan.
+    /// Selection summary below the scrolling list, with a copyable plan.
     fn plan_bar(&mut self, ui: &mut Ui, data: &Arc<Data>, area: Rect) -> Vec<Action> {
         let mut actions = Vec::new();
         if self.picked.is_empty() {
@@ -3187,22 +3174,22 @@ impl RillApp {
             .collect();
         chosen.sort_by_key(|c| std::cmp::Reverse(c.logical_bytes));
         let total: u64 = chosen.iter().map(|c| frees(c)).sum();
-        let width = area.width().min(760.0);
         let rect = Rect::from_center_size(
-            pos2(area.center().x, area.bottom() - 36.0),
-            vec2(width, 60.0),
+            pos2(area.center().x, area.bottom() - 30.0),
+            vec2(area.width(), 60.0),
         );
         let p = ui.painter().clone();
-        w::shadow(&p, rect, 18);
-        p.rect_filled(rect, 18, th.popup);
+        w::shadow(&p, rect, 14);
+        p.rect_filled(rect, 14, th.popup);
         let inner = rect.shrink2(vec2(20.0, 10.0));
         p.text(
             pos2(inner.left(), inner.center().y - 9.0),
             Align2::LEFT_CENTER,
             format!(
-                "{} · {} selected",
+                "{} selected  ·  {} {}",
                 style::plural(chosen.len() as u64, "item"),
-                style::bytes(chosen.iter().map(|c| size_metric(c, self.allocated)).sum())
+                style::bytes(chosen.iter().map(|c| size_metric(c, self.allocated)).sum()),
+                if self.allocated { "on disk" } else { "logical" }
             ),
             style::semibold(14.0),
             th.text,
@@ -4491,6 +4478,7 @@ mod tests {
         root: PathBuf,
         /// Widget names reported to assistive technology.
         announced: Vec<String>,
+        labels: std::collections::HashMap<String, egui::Pos2>,
     }
 
     /// A unique, empty folder holding the fixture and the unused capture directory.
@@ -4557,6 +4545,7 @@ mod tests {
                 pointer: egui::pos2(5.0, 5.0),
                 root,
                 announced: Vec::new(),
+                labels: Default::default(),
             }
         }
 
@@ -4571,6 +4560,15 @@ mod tests {
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
             let output = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+            self.labels.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let pos = text.pos + text.galley.size() * 0.5;
+                    if clipped.clip_rect.contains(pos) {
+                        self.labels.insert(text.galley.text().to_owned(), pos);
+                    }
+                }
+            }
             for event in &output.platform_output.events {
                 if let egui::output::OutputEvent::Clicked(info) = event {
                     self.announced.extend(info.label.clone());
@@ -4615,6 +4613,27 @@ mod tests {
             self.settle();
         }
 
+        fn click_label(&mut self, label: &str) {
+            let pos = *self
+                .labels
+                .get(label)
+                .unwrap_or_else(|| panic!("Missing {label}: {:?}", self.labels.keys()));
+            self.click_at(pos);
+        }
+
+        fn wait_for_label(&mut self, label: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !self.labels.contains_key(label) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Missing {label}: {:?}",
+                    self.labels.keys()
+                );
+                std::thread::yield_now();
+                self.run(Vec::new());
+            }
+        }
+
         fn click_hit(&mut self, key: &str, id: usize) {
             let rect = self
                 .hits(key)
@@ -4648,6 +4667,79 @@ mod tests {
             self.run(vec![event(true), event(false)]);
             self.settle();
         }
+    }
+
+    #[test]
+    fn plan_review_selects_only_suggested_folders_and_rescan_clears_the_plan() {
+        use std::time::{Duration, SystemTime};
+        let mut d = Driver::new("plan");
+        for (name, age) in [("idle", 30), ("recent", 1)] {
+            let project = d.root.join(name);
+            std::fs::create_dir_all(project.join("target")).unwrap();
+            std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+            let path = project.join("target/build");
+            std::fs::write(&path, vec![7; 65536]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(86400 * age))
+                .unwrap();
+        }
+        d.app.install(Data::analyze(snapshot(&d.root)));
+        d.app.tab = Tab::Insights;
+        d.settle();
+        d.click_label("Build plan");
+        d.wait_for_label("Review folders");
+        assert!(d.app.picked.is_empty());
+        for label in ["Compare", "Duplicates", "Workspaces", "Plan"] {
+            d.click_label(label);
+        }
+        d.click_label("Review folders");
+        assert_eq!(d.app.tab, Tab::Cleanup);
+        assert_eq!(d.app.picked.len(), 1);
+        let data = d.app.data.as_ref().unwrap();
+        let selected = *d.app.picked.iter().next().unwrap();
+        assert_eq!(
+            data.reclaim.candidates[selected].path,
+            d.root.join("idle/target")
+        );
+        assert!(d.root.join("idle/target/build").is_file());
+        d.app.install(Data::analyze(snapshot(&d.root)));
+        assert!(d.app.capture_plan_ready().is_err());
+        assert!(d.app.picked.is_empty());
+    }
+
+    #[test]
+    fn comparison_and_duplicates_keep_separate_state_and_require_an_explicit_read() {
+        let mut d = Driver::new("compare");
+        d.app.tab = Tab::Insights;
+        d.settle();
+        d.click_label("Compare");
+        d.click_label("Remember this scan");
+        for folder in ["one", "two"] {
+            let dir = d.root.join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::File::create(dir.join("sample.bin"))
+                .unwrap()
+                .set_len(10 << 20)
+                .unwrap();
+        }
+        d.click_label("Rescan and compare");
+        d.wait_for_label("+10.0 MB");
+        d.click_label("Duplicates");
+        d.click_label("Find matches");
+        let consent = "Read and compare these two files";
+        let result = "Primary contents match. Permissions and other streams may differ.";
+        d.wait_for_label(consent);
+        assert!(!d.labels.contains_key(result));
+        d.click_label(consent);
+        d.wait_for_label(result);
+        d.click_label("Compare");
+        assert!(d.labels.contains_key("+10.0 MB"));
+        d.click_label("Forget");
+        assert!(d.labels.contains_key("Remember this scan"));
+        assert!(d.app.picked.is_empty());
     }
 
     #[test]

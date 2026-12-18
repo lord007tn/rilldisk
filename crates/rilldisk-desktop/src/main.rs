@@ -90,7 +90,7 @@ fn main() -> eframe::Result {
             "--help" | "-h" => {
                 attach_console();
                 println!(
-                    "rilldisk-desktop [PATH] [--theme light|dark] [--palette tide|moss|aurora] [--size WIDTHxHEIGHT] [--capture DIR [--tour issues|navigation|video|cleanup-view|stop-rescan|updates]] [--capture-cleanup DIR]\n\nOpens the RillDisk desktop app. PATH starts a scan immediately.\n--capture runs a scripted tour and saves screenshots to DIR (development).\n--capture-cleanup captures the cleanup dialogs; it only removes folders from a synthetic fixture.\n--version prints the version."
+                    "rilldisk-desktop [PATH] [--theme light|dark] [--palette tide|moss|aurora] [--size WIDTHxHEIGHT] [--capture DIR [--tour issues|navigation|video|cleanup-view|plan|stop-rescan|updates]] [--capture-cleanup DIR]\n\nOpens the RillDisk desktop app. PATH starts a scan immediately.\n--capture runs a scripted tour and saves screenshots to DIR (development).\n--capture-cleanup captures the cleanup dialogs; it only removes folders from a synthetic fixture.\n--version prints the version."
                 );
                 return Ok(());
             }
@@ -115,7 +115,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         Some("updates") if matches!(capture, Some((_, Capture::Tour))) => false,
-        Some("navigation" | "video" | "cleanup-view" | "stop-rescan")
+        Some("navigation" | "video" | "cleanup-view" | "plan" | "stop-rescan")
             if path.is_some() && matches!(capture, Some((_, Capture::Tour))) =>
         {
             false
@@ -139,7 +139,7 @@ fn main() -> eframe::Result {
         Some(other) => {
             attach_console();
             eprintln!(
-                "invalid --tour {other}; use `issues`, `navigation`, `video`, `cleanup-view` or `stop-rescan` with PATH --capture DIR, or `updates` with --capture DIR."
+                "invalid --tour {other}; use `issues`, `navigation`, `video`, `cleanup-view`, `plan` or `stop-rescan` with PATH --capture DIR, or `updates` with --capture DIR."
             );
             return Ok(());
         }
@@ -151,6 +151,9 @@ fn main() -> eframe::Result {
         let kind = match (path.is_none(), mode) {
             (false, Capture::Tour) if navigation_tour => return capture::Tour::navigation(dir),
             (false, Capture::Tour) if video_tour => return capture::Tour::video(dir),
+            (false, Capture::Tour) if tour_name.as_deref() == Some("plan") => {
+                return capture::Tour::plan(dir);
+            }
             (false, Capture::Tour) if cleanup_view_tour => {
                 return capture::Tour::cleanup_view(dir);
             }
