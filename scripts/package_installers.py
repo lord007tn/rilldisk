@@ -39,6 +39,8 @@ import tempfile
 import time
 import zipfile
 
+import windows_signing
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PACKAGING = REPO / "packaging"
 SOURCE = "https://github.com/lord007tn/rilldisk"
@@ -135,6 +137,9 @@ def msi(args):
     wix = args.wix or shutil.which("wix") or sys.exit("wix (WiX Toolset 5) not found; dotnet tool install --global wix --version 5.0.2")
     with tempfile.TemporaryDirectory() as tmp:
         stage = unpack(out, args.tag, args.target, pathlib.Path(tmp) / "stage")
+        if args.sign_thumbprint or args.timestamp_url:
+            for program in ("rilldisk.exe", "rilldisk-desktop.exe"):
+                windows_signing.verify(stage / program, args)
         (stage / "installed-by").write_text("msi\n", encoding="utf-8")
         run(wix, "build", PACKAGING / "windows" / "rilldisk.wxs", "-arch", arch,
             "-ext", "WixToolset.UI.wixext", "-ext", "WixToolset.Util.wixext",
@@ -143,6 +148,7 @@ def msi(args):
     # Windows Installer's ICE checks. ICE57 cannot see that HKMU means HKLM in a
     # per-machine package; ICE61 flags same-version upgrades, which are wanted.
     run(wix, "msi", "validate", "-sice", "ICE57", "-sice", "ICE61", name)
+    windows_signing.sign(name, args)
     record(out, "msi", args.target, name, args)
 
 
@@ -414,6 +420,7 @@ def main():
         p.add_argument("--commit", required=True)
         p.add_argument("--out", default="dist")
         if name == "msi":
+            windows_signing.options(p)
             p.add_argument("--wix", help="path to wix.exe (default: on PATH)")
         if name == "linux":
             p.add_argument("--formats", default="deb,rpm,appimage")

@@ -110,7 +110,7 @@ pub struct Candidate {
     /// Newest last-write time of a file in the folder. Folder times are left out:
     /// adding or removing an entry refreshes a folder's time without anyone
     /// working there (a partial cleanup would make its parent look active). The
-    /// folder's own time when it holds no files.
+    /// folder's own time when it holds no files. Unknown if any file lacks a timestamp.
     pub newest_modified_unix_ms: Option<u64>,
     /// Whole days since a file in the folder was written, if known.
     pub idle_days: Option<u64>,
@@ -172,8 +172,7 @@ pub struct ReclaimReport {
 
 const NOTICE: &str = "Metadata-only suggestions. RillDisk never deletes anything on its own. Verify each path, \
 prefer the suggested tool command, and treat 'review' candidates as possibly unique work. \
-Freed-space figures count hard links found within this scan; scan the whole drive for the \
-most accurate numbers.";
+Recovery estimates exclude observed shared files. Links outside the scan and items in Trash may retain space.";
 
 struct Rule {
     category: Category,
@@ -1036,7 +1035,11 @@ fn discover(snapshot: &Snapshot) -> ReclaimReport {
         }
         let entry = &entries[*id];
         let subtree = subtree(snapshot, *id);
-        let newest = subtree.newest_file_ms.or(entry.modified_unix_ms);
+        let newest = if subtree.missing_file_time {
+            None
+        } else {
+            subtree.newest_file_ms.or(entry.modified_unix_ms)
+        };
         let mut reason = rule.reason.to_string();
         if let Some(detail) = detail {
             reason.push(' ');
@@ -1409,6 +1412,7 @@ struct Subtree {
     shared_bytes: u64,
     /// Newest file write time; folder and link times are not work.
     newest_file_ms: Option<u64>,
+    missing_file_time: bool,
 }
 
 fn subtree(snapshot: &Snapshot, id: usize) -> Subtree {
@@ -1416,6 +1420,7 @@ fn subtree(snapshot: &Snapshot, id: usize) -> Subtree {
         exclusive_bytes: 0,
         shared_bytes: 0,
         newest_file_ms: None,
+        missing_file_time: false,
     };
     let mut stack = vec![id];
     while let Some(current) = stack.pop() {
@@ -1427,6 +1432,7 @@ fn subtree(snapshot: &Snapshot, id: usize) -> Subtree {
                 } else {
                     found.exclusive_bytes += entry.allocated_bytes.unwrap_or(entry.logical_bytes);
                 }
+                found.missing_file_time |= entry.modified_unix_ms.is_none();
                 found.newest_file_ms = found.newest_file_ms.max(entry.modified_unix_ms);
             }
             EntryKind::Directory => {

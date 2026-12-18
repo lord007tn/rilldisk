@@ -38,7 +38,7 @@ A lock (`git worktree lock`) also matters: someone said "keep this".
 2. **What runs.** The user's own `git`, found on `PATH`, never a shell. Per
    worktree, at most these commands, each run with
    `git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false -C <worktree>`:
-   - `status --porcelain=v2 --branch -z --untracked-files=normal`
+   - `status --porcelain=v2 --branch -z --untracked-files=normal --ignored=matching`
    - `log -1 --format=%ct HEAD`
    - `remote`
    - `rev-list --count HEAD --not --remotes`
@@ -87,8 +87,9 @@ A lock (`git worktree lock`) also matters: someone said "keep this".
    still using a folder, so the CLI says so next to every step but keep.
    Verdicts never change a candidate's safety class:
    worktrees stay "Review first". The wording says what Git reports, never that a
-   worktree is safe: `git status` does not list ignored files (`.env`, local
-   settings), and nothing here detects a program still working in the folder.
+   worktree is safe. Git-reported ignored entries block checked removal and
+   produce a keep recommendation. A single entry may cover a directory.
+   Nothing here detects a program still working in the folder.
 7. **At removal.** A worktree that carries a Git verdict into cleanup (the desktop
    with checks on, including worktrees whose check had not finished; the CLI with
    `--git`) is asked about again with the same commands right before it is moved.

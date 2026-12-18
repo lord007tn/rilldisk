@@ -40,6 +40,8 @@ pub struct GitState {
     pub changed_files: u64,
     /// Untracked files and folders (each untracked folder counts once), not ignored ones.
     pub untracked_items: u64,
+    /// Git may collapse an entire ignored directory to one item.
+    pub ignored_items: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<String>,
     /// Commits on HEAD that no remote-tracking branch holds, as of the last fetch.
@@ -65,6 +67,7 @@ pub struct GitState {
 pub enum Verdict {
     /// Changed or untracked files would be lost.
     UncommittedChanges,
+    IgnoredFiles,
     /// Commits on a detached HEAD that exist nowhere else.
     CommitsOnlyHere,
     /// Locked with `git worktree lock`.
@@ -82,6 +85,7 @@ impl Verdict {
     pub fn label(self) -> &'static str {
         match self {
             Verdict::UncommittedChanges => "Uncommitted changes",
+            Verdict::IgnoredFiles => "Ignored files",
             Verdict::CommitsOnlyHere => "Commits only here",
             Verdict::Locked => "Locked",
             Verdict::Active => "Active",
@@ -90,8 +94,7 @@ impl Verdict {
         }
     }
 
-    /// Git reports nothing that removal would lose. Git does not see ignored
-    /// files (`.env`, local settings) and cannot tell whether a program is still
+    /// Git reports nothing that removal would lose. Git cannot tell whether a program is still
     /// working there, so this is never a guarantee.
     pub fn no_reported_loss(self) -> bool {
         matches!(self, Verdict::CleanIdle | Verdict::Active)
@@ -195,6 +198,8 @@ impl GitReport {
             Verdict::CommitsOnlyHere
         } else if state.locked {
             Verdict::Locked
+        } else if state.ignored_items > 0 {
+            Verdict::IgnoredFiles
         } else if idle.is_some_and(|d| d >= stale_days) {
             Verdict::CleanIdle
         } else if idle.is_some() {
@@ -228,11 +233,18 @@ impl GitReport {
                 }
                 parts.push(text);
             }
+            Verdict::IgnoredFiles => (),
             Verdict::Locked => parts.push("Locked with git worktree lock".into()),
             Verdict::Active | Verdict::CleanIdle => {
-                parts.push("No changes Git reports (ignored files are not checked)".into())
+                parts.push("No changes or ignored items reported by Git".into())
             }
             Verdict::Unknown => parts.push("Clean, but its age is unknown".into()),
+        }
+        if state.ignored_items > 0 {
+            parts.push(format!(
+                "{} may contain local work",
+                plural(state.ignored_items, "ignored item")
+            ));
         }
         if let Some(days) = idle {
             parts.push(match days {
@@ -279,8 +291,10 @@ impl GitReport {
         }
         let idle_enough = idle.is_some_and(|d| d >= stale_days);
         let next_step = match verdict {
-            _ if state.locked => NextStep::Keep,
-            Verdict::Unknown | Verdict::Locked | Verdict::Active => NextStep::Keep,
+            _ if state.locked || state.ignored_items > 0 => NextStep::Keep,
+            Verdict::IgnoredFiles | Verdict::Unknown | Verdict::Locked | Verdict::Active => {
+                NextStep::Keep
+            }
             Verdict::UncommittedChanges | Verdict::CommitsOnlyHere if idle_enough => {
                 NextStep::ArchiveThenRemove
             }
@@ -291,6 +305,9 @@ impl GitReport {
             Verdict::CleanIdle => NextStep::Remove,
         };
         let suggested_action = match verdict {
+            _ if state.ignored_items > 0 => {
+                format!("Keep and review ignored items with git -C {here} status --ignored")
+            }
             Verdict::UncommittedChanges => format!(
                 "Commit or stash the changes in {here} (git -C {here} status), then git worktree remove {here}"
             ),
@@ -306,7 +323,10 @@ impl GitReport {
                 ),
                 None => format!("git worktree remove {here}"),
             },
-            Verdict::Active | Verdict::CleanIdle | Verdict::Unknown => {
+            Verdict::IgnoredFiles | Verdict::Active | Verdict::Unknown => {
+                "Keep this worktree and verify who is using it.".into()
+            }
+            Verdict::CleanIdle => {
                 format!("git worktree remove {here}")
             }
         };
@@ -401,6 +421,7 @@ pub fn inspect(path: &Path) -> Result<GitState, String> {
             "--branch",
             "-z",
             "--untracked-files=normal",
+            "--ignored=matching",
         ],
     )?;
     let mut state = parse_status(&status);
@@ -597,6 +618,7 @@ pub fn parse_status(output: &str) -> GitState {
                 fields.next();
             }
             Some(b'?') => state.untracked_items += 1,
+            Some(b'!') => state.ignored_items += 1,
             _ => {}
         }
     }
@@ -604,7 +626,7 @@ pub fn parse_status(output: &str) -> GitState {
 }
 
 /// Run one read-only Git command in `dir` and return its standard output.
-fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     // Lossy: a file name that is not UTF-8 must not empty the whole output.
     run_bytes(dir, args, None).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
@@ -626,6 +648,11 @@ fn run_bytes(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8
         .arg(&dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         // Inspect the folder itself, whatever the parent process points Git at.
@@ -662,8 +689,7 @@ fn run_bytes(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8
     let mut stderr = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
     });
     let err = std::thread::spawn(move || {
         let mut text = String::new();
@@ -687,7 +713,10 @@ fn run_bytes(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8
             Err(error) => return Err(format!("could not wait for Git ({error})")),
         }
     };
-    let out = out.join().unwrap_or_default();
+    let out = out
+        .join()
+        .map_err(|_| "Git output reader stopped".to_string())?
+        .map_err(|e| format!("Could not read Git output ({e})"))?;
     let err = err.join().unwrap_or_default();
     if status.success() {
         Ok(out)
@@ -830,6 +859,17 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
             "{}",
             report.summary
         );
+    }
+
+    #[test]
+    fn ignored_files_block_whole_workspace_removal_even_when_idle() {
+        let state = parse_status("# branch.head main\0! private.txt\0! node_modules/\0");
+        assert_eq!(state.ignored_items, 2);
+        let report = GitReport::new(Ok(state), Path::new("/project"), Some(DAY), 40 * DAY, 14);
+        assert_eq!(report.verdict, Verdict::IgnoredFiles);
+        assert_eq!(report.next_step, NextStep::Keep);
+        assert!(!report.verdict.no_reported_loss());
+        assert!(!report.suggested_action.contains("remove"));
     }
 
     #[test]

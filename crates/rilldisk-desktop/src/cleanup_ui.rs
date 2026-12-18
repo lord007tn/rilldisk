@@ -3,7 +3,7 @@
 //! safe", the selection bar's remove buttons, the confirmation dialog, progress
 //! and the result summary. The work runs in `rilldisk_core::cleanup`; see
 //! docs/proposals/cleanup.md for the scope and safety rules.
-use crate::app::{Data, RillApp, frees};
+use crate::app::{Data, RillApp};
 use crate::icons::{self, Icon};
 use crate::style::{self, t};
 use crate::widgets::{self as w, Kind};
@@ -165,7 +165,7 @@ pub fn idle_button(app: &mut RillApp, ui: &mut Ui, data: &Arc<Data>) {
             &format!("Select clean idle worktrees · {}", idle.len()),
         )
         .on_hover_text(format!(
-            "Ticks worktrees where Git reports no uncommitted or untracked changes, no commits that exist only there and no lock, and nothing changed for {} days or more (Settings). Git does not see ignored files such as .env, and RillDisk cannot tell whether an agent is still running there: they stay Review first. Branch commits stay in the repository.",
+            "Ticks worktrees where Git reports no uncommitted or untracked changes, no commits that exist only there and no lock, and nothing changed for {} days or more (Settings). Git-reported ignored items block selection. RillDisk cannot tell whether an agent is still running there: they stay Review first. Branch commits stay in the repository.",
             app.stale_days()
         ))
         .on_disabled_hover_text("Every clean idle worktree is already ticked.")
@@ -298,6 +298,8 @@ fn poll(app: &mut RillApp, ctx: &egui::Context) {
                     removed: 0,
                     failed: 1,
                     freed_bytes: 0,
+                    available_before_bytes: None,
+                    available_after_bytes: None,
                     cancelled: false,
                     follow_ups: vec![
                         "The cleanup worker stopped unexpectedly. Rescan to see what changed."
@@ -503,19 +505,14 @@ fn confirm_dialog(app: &mut RillApp, ctx: &egui::Context) {
     let plan = &confirm.plan;
     let data = &confirm.data;
     let permanent = plan.mode == CleanupMode::Permanent;
-    let frees_of = |entry_id: usize| {
-        data.candidate_of
-            .get(&entry_id)
-            .map_or(0, |&i| frees(&data.reclaim.candidates[i]))
-    };
     let known = crate::app::allocation_known(
         plan.items
             .iter()
             .filter_map(|i| data.candidate_of.get(&i.entry_id))
             .map(|&i| &data.reclaim.candidates[i]),
     );
-    let floor = crate::app::floor_word(known);
-    let total: u64 = plan.items.iter().map(|i| frees_of(i.entry_id)).sum();
+    let estimate = crate::app::estimate_word(known);
+    let total = plan.total_exclusive_bytes;
     let reviews = plan
         .items
         .iter()
@@ -543,13 +540,13 @@ fn confirm_dialog(app: &mut RillApp, ctx: &egui::Context) {
             "None of the ticked folders can be removed.".to_string()
         } else if permanent {
             format!(
-                "Frees {floor} {} on disk · {}. This cannot be undone.",
+                "May release {estimate} {} on disk · {}. This cannot be undone.",
                 style::bytes(total),
                 style::plural(plan.total_files, "file")
             )
         } else {
             format!(
-                "Frees {floor} {} on disk once the {} is emptied · {}. You can restore them from there.",
+                "May release {estimate} {} on disk once the {} is emptied · {}. You can restore them from there.",
                 style::bytes(total),
                 CleanupMode::trash_name(),
                 style::plural(plan.total_files, "file")
@@ -562,6 +559,12 @@ fn confirm_dialog(app: &mut RillApp, ctx: &egui::Context) {
             &heading,
             &sub,
         );
+        if plan.shared_selection_bytes > 0 {
+            ui.label(format!(
+                "Also selected all known links to {}. Links outside this scan may still exist.",
+                style::bytes(plan.shared_selection_bytes)
+            ));
+        }
         ui.add_space(14.0);
         egui::ScrollArea::vertical()
             .max_height(300.0)
@@ -573,7 +576,7 @@ fn confirm_dialog(app: &mut RillApp, ctx: &egui::Context) {
                         ui,
                         item.safety,
                         &format!("{} · {}", item.label, item.safety.label()),
-                        Some(frees_of(item.entry_id)),
+                        Some(item.exclusive_bytes),
                         &item.path.display().to_string(),
                         None,
                     );
@@ -648,7 +651,7 @@ fn confirm_dialog(app: &mut RillApp, ctx: &egui::Context) {
                 ui,
                 th.info,
                 Icon::Eye,
-                "Git does not see ignored files (such as .env or local settings), and RillDisk cannot tell whether an agent is still running in a worktree.",
+                "Check for local settings and ignored files. RillDisk cannot tell whether an agent is still running in a worktree.",
             );
             ui.add_space(6.0);
         }
@@ -753,7 +756,7 @@ fn progress_dialog(app: &mut RillApp, ctx: &egui::Context) {
             th.accent,
             &verb,
             &format!(
-                "{} of {} · {} freed so far",
+                "{} of {} · {} processed (estimate)",
                 style::count(done.min(total) as u64),
                 style::count(total as u64),
                 style::bytes(freed)
@@ -808,19 +811,10 @@ fn progress_dialog(app: &mut RillApp, ctx: &egui::Context) {
 
 fn result_dialog(app: &mut RillApp, ctx: &egui::Context) {
     let th = t();
-    let allocated = app.allocated;
     let Some(finished) = &app.cleanup.result else {
         return;
     };
     let report = &finished.report;
-    // The confirmation showed this metric; report the same one.
-    let freed: u64 = report
-        .items
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Removed { .. }))
-        .filter_map(|r| finished.data.candidate_of.get(&r.item.entry_id))
-        .map(|&i| frees(&finished.data.reclaim.candidates[i]))
-        .sum();
     let known = crate::app::allocation_known(
         report
             .items
@@ -852,9 +846,11 @@ fn result_dialog(app: &mut RillApp, ctx: &egui::Context) {
             "{} {verb}",
             style::plural(report.removed as u64, "folder")
         )];
-        if !allocated && report.removed > 0 {
-            parts.push(format!("{} on disk", style::bytes(report.freed_bytes)));
-        }
+        parts.push(format!(
+            "Estimated footprint {} {}",
+            crate::app::estimate_word(known),
+            style::bytes(report.freed_bytes)
+        ));
         if report.failed > 0 {
             parts.push(format!("{} failed", style::count(report.failed as u64)));
         }
@@ -868,13 +864,17 @@ fn result_dialog(app: &mut RillApp, ctx: &egui::Context) {
             ui,
             if clean { Icon::Check } else { Icon::Warning },
             if clean { th.good } else { th.warn },
-            &format!(
-                "Freed {} {} on disk",
-                crate::app::floor_word(known),
-                style::bytes(freed)
-            ),
+            &match (report.available_before_bytes, report.available_after_bytes) {
+                (Some(before), Some(after)) => format!(
+                    "Available space   {} → {}",
+                    style::bytes(before),
+                    style::bytes(after)
+                ),
+                _ => "Available space unknown".to_owned(),
+            },
             &parts.join(" · "),
         );
+        ui.label("Scan volume only. Other activity can change available space during cleanup.");
         ui.add_space(12.0);
         let problems: Vec<(String, String, Color32)> = report
             .items

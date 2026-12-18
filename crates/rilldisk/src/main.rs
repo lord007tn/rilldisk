@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rilldisk_core::{
     Backend, ReclaimDiscovery, ReclaimReport, Safety, ScanControl, ScanOptions, Snapshot, Summary,
     protect::{self, Protected},
-    scan, volumes,
+    scan,
+    search::parse_size,
+    volumes,
 };
 use std::{
     ffi::OsString,
@@ -22,12 +24,15 @@ use std::{
 mod cleanup;
 mod mcp;
 mod setup;
+mod storage;
 mod update;
+
+const BASELINE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Disk intelligence for Windows, Linux and macOS. Local, metadata-only, native Rust.",
+    about = "Disk intelligence for Windows, Linux and macOS. Local metadata scans in native Rust.",
     after_help = "AGPL-3.0-only. Source: https://github.com/lord007tn/rilldisk"
 )]
 struct Cli {
@@ -88,6 +93,148 @@ impl From<BackendArg> for Backend {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview idle ignored build output after verifying a checkpoint and a test restoration.
+    Hibernate {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        restored: PathBuf,
+        #[arg(long)]
+        receipt: String,
+        #[arg(long, required = true)]
+        read_contents: bool,
+        #[arg(long, default_value="10GiB", value_parser=parse_size)]
+        max_size: u64,
+        #[arg(long, default_value_t = 14)]
+        idle_days: u64,
+        /// Check running executable locations before planning and again after confirmation.
+        #[cfg(windows)]
+        #[arg(long)]
+        check_processes: bool,
+        /// Review interactively before moving eligible folders to Trash. No permanent mode.
+        #[arg(long)]
+        #[cfg_attr(windows, arg(requires = "check_processes"))]
+        move_to_trash: bool,
+    },
+    /// Append a private scan summary and evaluate this project's saved logical budget.
+    History {
+        #[command(flatten)]
+        args: ScanArgs,
+        /// Existing private directory for one root. No automatic deletion.
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long, value_parser=parse_size)]
+        budget: Option<u64>,
+        /// Compare up to this many previous summaries.
+        #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u8).range(1..=64))]
+        window: u8,
+        /// Return code 4 on a budget overrun.
+        #[arg(long)]
+        fail_over_budget: bool,
+    },
+    /// List up to 500 largest virtual disk images, optionally alongside Docker's own JSON lines.
+    VirtualDisks {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        docker_usage: Option<PathBuf>,
+    },
+    /// Create a detached copy of a trusted Git workspace, including ignored files and local Git objects.
+    Checkpoint {
+        source: PathBuf,
+        destination: PathBuf,
+        #[arg(long, required = true)]
+        read_contents: bool,
+        #[arg(long, default_value = "10GiB", value_parser = parse_size)]
+        max_size: u64,
+    },
+    /// Restore a trusted checkpoint into a new directory using its original SHA-256 receipt.
+    Restore {
+        source: PathBuf,
+        destination: PathBuf,
+        #[arg(long)]
+        receipt: String,
+        #[arg(long, required = true)]
+        read_contents: bool,
+        #[arg(long, default_value = "10GiB", value_parser = parse_size)]
+        max_size: u64,
+    },
+    /// Save a private JSON summary of this root and its immediate folders.
+    Baseline {
+        #[command(flatten)]
+        args: ScanArgs,
+    },
+    /// Compare folder growth against a previous baseline. JSON output.
+    Compare {
+        #[command(flatten)]
+        args: ScanArgs,
+        /// Repeat in chronological order for up to 64 private summaries.
+        #[arg(long, required = true)]
+        baseline: Vec<PathBuf>,
+        /// Exit with code 4 when the current logical size exceeds the budget.
+        #[arg(long, requires = "budget")]
+        fail_over_budget: bool,
+        /// Optional maximum logical size of the scanned project.
+        #[arg(long, value_parser = parse_size)]
+        budget: Option<u64>,
+    },
+    /// Simulate reclaiming additional space without removing anything. JSON output.
+    Plan {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long, value_parser = parse_size)]
+        recover: u64,
+        #[arg(long, default_value_t = 14)]
+        idle_days: u64,
+        /// Recheck link counts for eligible files, including links outside the scan.
+        #[arg(long)]
+        verify_links: bool,
+        /// Exclude candidates containing running programs and their subfolders (Windows).
+        #[arg(long)]
+        check_processes: bool,
+        /// JSON list of workspace roots declared active by editors or agents.
+        #[arg(long)]
+        owners: Option<PathBuf>,
+    },
+    /// List worktrees and the generated folders inside each. Never removes anything.
+    Workspaces {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long)]
+        git: bool,
+        /// Identify worktrees containing running programs (Windows).
+        #[arg(long)]
+        check_processes: bool,
+        /// JSON list of workspace roots declared active by editors or agents.
+        #[arg(long)]
+        owners: Option<PathBuf>,
+    },
+    /// Search by name and filters such as type:vm, size:>1GB and modified:<7d.
+    Search {
+        #[command(flatten)]
+        args: ScanArgs,
+        query: String,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+    },
+    /// Compare the primary contents of exactly two regular files. Never removes files.
+    VerifyPair {
+        left: PathBuf,
+        right: PathBuf,
+        /// Consent to read the contents of these two files.
+        #[arg(long, required = true)]
+        read_contents: bool,
+    },
+    /// Find matching names and file lengths. Contents are not verified.
+    Matches {
+        #[command(flatten)]
+        args: ScanArgs,
+        #[arg(long, default_value = "10MiB", value_parser = parse_size)]
+        min_size: u64,
+    },
+
     /// Scan a directory or drive without reading file contents.
     Scan {
         #[command(flatten)]
@@ -261,7 +408,316 @@ enum ReportFormat {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<ExitCode> {
+    use rilldisk_core::insights::{self, Baseline};
     match Cli::parse().command {
+        Command::Checkpoint {
+            source,
+            destination,
+            max_size,
+            read_contents,
+        } => {
+            anyhow::ensure!(read_contents, "Explicit content consent required");
+            let result =
+                rilldisk_core::recovery::copy_workspace(&source, &destination, max_size, None)?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Restore {
+            source,
+            destination,
+            max_size,
+            read_contents,
+            receipt,
+        } => {
+            anyhow::ensure!(read_contents, "Explicit content consent required");
+            let result = rilldisk_core::recovery::copy_workspace(
+                &source,
+                &destination,
+                max_size,
+                Some(&receipt),
+            )?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::History {
+            args,
+            store,
+            budget,
+            window,
+            fail_over_budget,
+        } => {
+            let mut exceeded = false;
+            let code = run(args, Hint::Stderr, |w, s| {
+                let (report, over) = storage::record(s, &store, budget, window as usize)?;
+                exceeded = over;
+                writeln!(w, "{report}")?;
+                Ok(())
+            })
+            .await?;
+            Ok(if exceeded && fail_over_budget {
+                ExitCode::from(4)
+            } else {
+                code
+            })
+        }
+        Command::VirtualDisks { args, docker_usage } => {
+            run(args, Hint::Stderr, |w, s| {
+                writeln!(w, "{}", storage::disks(s, docker_usage.as_deref())?)?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Hibernate {
+            args,
+            checkpoint,
+            restored,
+            receipt,
+            read_contents,
+            max_size,
+            idle_days,
+            #[cfg(windows)]
+            check_processes,
+            move_to_trash,
+        } => {
+            use rilldisk_core::recovery::{ignored_build, verify_rehearsal};
+            anyhow::ensure!(
+                read_contents && args.output.is_none() && !args.cross_filesystems,
+                "Use --read-contents with local, terminal output"
+            );
+            let mut code = 0;
+            let scan_code = run(args, Hint::Off, |writer, snapshot| {
+                anyhow::ensure!(
+                    snapshot.summary.complete,
+                    "Hibernation requires a complete scan"
+                );
+                let root = &snapshot.summary.root;
+                let check = || verify_rehearsal(root, &checkpoint, &restored, &receipt, max_size);
+                check()?;
+                let (mut report, mut guard) = insight_report(snapshot)?;
+                #[cfg(not(windows))]
+                let check_processes = false;
+                let activity = check_processes
+                    .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
+                    .transpose()?;
+                guard.protect_tree(&root.join(".git"), "Git administration data");
+                let plan = insights::propose(snapshot, &report, u64::MAX, idle_days, &guard);
+                let ids: std::collections::HashSet<_> = plan.entries.into_iter().collect();
+                report.retain(|c| ids.contains(&c.entry_id) && ignored_build(root, c));
+                report.capture_cleanup_identities();
+                if move_to_trash {
+                    if let Some(check) = &activity {
+                        report_process_check("Before confirmation", check);
+                    }
+                    let options = cleanup::Options {
+                        permanent: false,
+                        yes: false,
+                        json: false,
+                        protected: Default::default(),
+                    };
+                    code = cleanup::run(writer, snapshot, &report, options, || {
+                        check()?;
+                        anyhow::ensure!(
+                            report.candidates.iter().all(|c| ignored_build(root, c)),
+                            "Git eligibility changed. Stopping."
+                        );
+                        if check_processes {
+                            let active = rilldisk_core::activity::check(&mut report.clone(), None)?;
+                            report_process_check("After confirmation", &active);
+                            anyhow::ensure!(
+                                active.running_in_candidates.is_empty(),
+                                "A program is running in the selection. Stopping."
+                            );
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    let preview = serde_json::json!({
+                        "preview": true,
+                        "verified_restore": true,
+                        "process_check": activity,
+                        "build_folders": report.candidates
+                    });
+                    writeln!(writer, "{preview}")?;
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(if code == 0 {
+                scan_code
+            } else {
+                ExitCode::from(code)
+            })
+        }
+        Command::Baseline { args } => {
+            run(args, Hint::Stderr, |w, s| {
+                let baseline = Baseline::capture(s).map_err(anyhow::Error::msg)?;
+                let encoded = serde_json::to_vec(&baseline)?;
+                anyhow::ensure!(encoded.len() < BASELINE_LIMIT, "Baseline exceeds 16 MiB");
+                w.write_all(&encoded)?;
+                writeln!(w)?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Compare {
+            args,
+            baseline,
+            budget,
+            fail_over_budget,
+        } => {
+            let previous = read_baselines(&baseline)?;
+            let old = &previous[0];
+            let mut exceeded = false;
+            let code = run(args, Hint::Stderr, |w, s| {
+                let new = Baseline::capture(s).map_err(anyhow::Error::msg)?;
+                let history =
+                    insights::history(&previous, &new, budget).map_err(anyhow::Error::msg)?;
+                let changes = new.changes(old).map_err(anyhow::Error::msg)?;
+                exceeded = budget.is_some_and(|b| new.logical_bytes > b);
+                let elapsed = new.started_unix_ms - old.started_unix_ms;
+                let growth = new.logical_bytes as i128 - old.logical_bytes as i128;
+                anyhow::ensure!(
+                    growth >= i64::MIN as i128,
+                    "Baseline size exceeds supported change range"
+                );
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "root":new.root,
+                    "elapsed_ms":elapsed,
+                    "logical_change_bytes":growth,
+                    "before_allocated_bytes":old.allocated_bytes,
+                    "after_allocated_bytes":new.allocated_bytes,
+                    "budget_bytes":budget,
+                    "over_budget_bytes":budget.map(|b|new.logical_bytes.saturating_sub(b)),
+                    "linear_days_to_budget":history.linear_days_to_budget,
+                    "median_bytes_per_day":history.median_bytes_per_day,
+                    "history":history.points,
+                    "folders":changes
+                    })
+                )?;
+                Ok(())
+            })
+            .await?;
+            Ok(if exceeded && fail_over_budget {
+                ExitCode::from(4)
+            } else {
+                code
+            })
+        }
+        Command::Search { args, query, limit } => run(args, Hint::Stderr, |w, s| {
+            let filter = rilldisk_core::search::Filter::parse(&query, now_ms());
+            let (total, ids) = filter.largest(s, limit as usize);
+            let entries = ids.into_iter().map(|id| s.view(id)).collect::<Vec<_>>();
+            writeln!(
+                w,
+                "{}",
+                serde_json::json!({"complete":s.summary.complete,"total":total,"entries":entries})
+            )?;
+            Ok(())
+        })
+        .await,
+        Command::VerifyPair {
+            left,
+            right,
+            read_contents,
+        } => {
+            anyhow::ensure!(read_contents, "Pass --read-contents to compare files");
+            let result = rilldisk_core::comparison::verify_pair(&left, &right)?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Matches { args, min_size } => {
+            run(args, Hint::Stderr, |w, s| {
+                let groups = insights::possible_duplicates(s, min_size)
+                    .into_iter()
+                    .map(|ids| ids.into_iter().map(|i| s.view(i)).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "complete":s.summary.complete,
+                    "content_verified":false,
+                    "groups":groups
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Plan {
+            args,
+            recover,
+            idle_days,
+            verify_links,
+            check_processes,
+            owners,
+        } => {
+            run(args, Hint::Stderr, |w, s| {
+                let (mut report, mut guard) = insight_report(s)?;
+                let activity = check_processes
+                    .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
+                    .transpose()?;
+                let declared = storage::owners(owners.as_deref(), &mut report, Some(&mut guard))?;
+                let (report, check) = if verify_links {
+                    let (report, check) = insights::check_plan_links(s, report, idle_days, &guard)?;
+                    (report, Some(check))
+                } else {
+                    (report, None)
+                };
+                let plan = insights::propose(s, &report, recover, idle_days, &guard);
+                let items: std::collections::HashMap<_, _> =
+                    report.candidates.iter().map(|c| (c.entry_id, c)).collect();
+                let selected: Vec<_> = plan.entries.iter().map(|id| items[id]).collect();
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "proposal":plan,
+                    "link_check":check,
+                    "declared_owners":declared,
+                    "process_check": activity,
+                    "items":selected,
+                    "notice":report.notice
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
+        Command::Workspaces {
+            args,
+            git,
+            check_processes,
+            owners,
+        } => {
+            run(args, Hint::Stderr, |w, s| {
+                let (mut report, _) = insight_report(s)?;
+                if git {
+                    report.inspect_git(now_ms(), rilldisk_core::git::DEFAULT_STALE_DAYS);
+                }
+                let activity = check_processes
+                    .then(|| rilldisk_core::activity::check(&mut report, None))
+                    .transpose()?;
+                let declared = storage::owners(owners.as_deref(), &mut report, None)?;
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                    "complete":report.scan_complete,
+                    "protected_excluded":report.protected_excluded,
+                    "ownership_checked":false,
+                    "declared_owners":declared,
+                    "process_check":activity,
+                    "workspaces":insights::workspaces(&report)
+                    })
+                )?;
+                Ok(())
+            })
+            .await
+        }
         Command::Update {
             check,
             yes,
@@ -408,6 +864,7 @@ async fn main() -> Result<ExitCode> {
                         json: matches!(format, ReportFormat::Json),
                         protected: extra.clone(),
                     },
+                    || Ok(()),
                 )?));
                 Ok(())
             })
@@ -454,6 +911,43 @@ async fn main() -> Result<ExitCode> {
             .await
         }
     }
+}
+
+/// Keep the oldest folder breakdown and only the totals of subsequent scans.
+fn read_baselines(paths: &[PathBuf]) -> Result<Vec<rilldisk_core::insights::Baseline>> {
+    use std::io::Read;
+    anyhow::ensure!(
+        !paths.is_empty() && paths.len() <= rilldisk_core::insights::MAX_BASELINES,
+        "Choose between 1 and 64 baselines"
+    );
+    let mut remaining = BASELINE_LIMIT;
+    let mut series = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = rilldisk_core::comparison::open_regular(path)?;
+        let mut bytes = Vec::new();
+        file.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= remaining, "Combined baselines exceed 16 MiB");
+        remaining -= bytes.len();
+        let mut scan: rilldisk_core::insights::Baseline = serde_json::from_slice(&bytes)?;
+        if !series.is_empty() {
+            scan.folders.clear();
+        }
+        series.push(scan);
+    }
+    Ok(series)
+}
+
+fn report_process_check(stage: &str, check: &rilldisk_core::activity::Activity) {
+    eprintln!(
+        "{stage}: {} processes could not be inspected. This check cannot establish inactivity.",
+        check.uninspected_processes
+    );
+}
+
+fn insight_report(snapshot: &Snapshot) -> Result<(ReclaimReport, rilldisk_core::cleanup::Guard)> {
+    let mut report = ReclaimDiscovery::new(snapshot).into_report(now_ms());
+    let guard = rilldisk_core::insights::planning_guard(&mut report).map_err(anyhow::Error::msg)?;
+    Ok((report, guard))
 }
 
 /// The `--protect` paths. Relative paths are refused rather than guessed.
@@ -772,13 +1266,17 @@ fn write_scan(
         Format::Jsonl => {
             serde_json::to_writer(
                 &mut *writer,
-                &serde_json::json!({"type":"summary", "data": snapshot.summary}),
+                &serde_json::json!({
+                "type":"summary", "data": snapshot.summary
+                }),
             )?;
             writeln!(writer)?;
             for entry in &snapshot.entries {
                 serde_json::to_writer(
                     &mut *writer,
-                    &serde_json::json!({"type":"entry", "data": snapshot.view(entry.id)}),
+                    &serde_json::json!({
+                    "type":"entry", "data": snapshot.view(entry.id)
+                    }),
                 )?;
                 writeln!(writer)?;
             }
@@ -805,8 +1303,8 @@ fn write_scan(
             if report.candidate_count > 0 {
                 writeln!(
                     writer,
-                    "\nReclaimable: frees {} {} on disk ({} total size) in {} candidates. Run `rilldisk reclaim` on this path for details.",
-                    floor_word(&report),
+                    "\nPotential recovery: {} {} on disk ({} total size) in {} candidates. Run `rilldisk reclaim` on this path for details.",
+                    estimate_word(&report),
                     human(report.total_exclusive_bytes),
                     human(report.total_logical_bytes),
                     report.candidate_count
@@ -829,8 +1327,8 @@ fn write_reclaim(
     let frees: u64 = outer.map(|c| c.exclusive_bytes).sum();
     writeln!(
         writer,
-        "\nReclaimable: frees {} {} on disk ({} total size) in {} candidates (>= {}).",
-        floor_word(report),
+        "\nPotential recovery: {} {} on disk ({} total size) in {} candidates (>= {}).",
+        estimate_word(report),
         human(frees),
         human(size),
         report.candidates.len(),
@@ -921,26 +1419,6 @@ fn options(
     }
 }
 
-fn parse_size(text: &str) -> Result<u64, String> {
-    let text = text.trim();
-    let split = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(split);
-    let number: f64 = number
-        .parse()
-        .map_err(|_| format!("invalid size: {text}"))?;
-    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        "t" | "tb" | "tib" => 1 << 40,
-        other => return Err(format!("unknown size unit: {other}")),
-    };
-    Ok((number * multiplier as f64) as u64)
-}
-
 pub(crate) fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut size = bytes as f64;
@@ -952,13 +1430,12 @@ pub(crate) fn human(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-/// "at least" when every candidate's allocated size is known (FREES is then a
-/// floor); "about" when some fell back to file length.
-pub(crate) fn floor_word(report: &ReclaimReport) -> &'static str {
+/// A folder scan can miss links outside the root.
+pub(crate) fn estimate_word(report: &ReclaimReport) -> &'static str {
     if report.total_allocated_bytes.is_some() {
-        "at least"
-    } else {
         "about"
+    } else {
+        "roughly (allocation unknown)"
     }
 }
 

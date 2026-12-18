@@ -11,8 +11,19 @@ use std::{path::Path, process::Command, sync::Arc};
 
 const DAY: u64 = 86_400_000;
 
+fn fixture_git() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
+    let output = fixture_git()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -30,7 +41,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn have_git() -> bool {
-    Command::new("git").arg("--version").output().is_ok()
+    fixture_git().arg("--version").output().is_ok()
 }
 
 fn now_ms() -> u64 {
@@ -157,7 +168,7 @@ fn worktree_verdicts_come_from_git_and_change_nothing() {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = fixture_git()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -367,6 +378,7 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     git(&repo, &["push", "-q", "origin", "main"]);
     let names = [
         "gets-dirty",
+        "gets-ignored",
         "gets-locked",
         "detached",
         "gets-busy",
@@ -446,6 +458,8 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     }
 
     // What changes between the check and the removal.
+    std::fs::write(repo.join(".git/info/exclude"), "private-notes.txt\n").unwrap();
+    std::fs::write(root.join("wt/gets-ignored/private-notes.txt"), "local work").unwrap();
     std::fs::write(root.join("wt/gets-dirty/new.txt"), "unsaved\n").unwrap();
     git(
         &repo,
@@ -493,6 +507,7 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     };
     refused("gets-dirty", "untracked item would be lost");
     refused("gets-locked", "Locked");
+    refused("gets-ignored", "ignored item");
     refused("detached", "exists nowhere else");
     refused("gets-busy", "now shows recent work");
     refused("repo-moved", "could not check it again");
@@ -502,4 +517,204 @@ fn cleanup_rechecks_git_and_refuses_stale_reassurance() {
     // Explicitly unchecked: no Git claim is made and the item is not refused for it.
     assert!(matches!(outcome("manual"), Outcome::Removed { .. }));
     assert_eq!(reached.len(), 2, "{reached:?}");
+}
+
+#[test]
+fn detached_workspace_roundtrip_preserves_staging_ignored_and_untracked_files() {
+    if !have_git() {
+        return;
+    }
+    use rilldisk_core::recovery::copy_workspace;
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let wt = root.join("wt/detached");
+    git(
+        &root.join("repo"),
+        &["worktree", "lock", wt.to_str().unwrap()],
+    );
+    fs::write(wt.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(wt.join("ignored.txt"), "private").unwrap();
+    fs::write(wt.join("README.md"), "staged\n").unwrap();
+    git(&wt, &["add", "README.md"]);
+    fs::write(wt.join("README.md"), "unstaged\n").unwrap();
+    fs::write(wt.join("local.txt"), "notes").unwrap();
+    let index = root.join("repo/.git/worktrees/detached/index");
+    let original = fs::read(&index).unwrap();
+    let checkpoint = root.join("safe");
+    let restored = root.join("restored");
+    assert!(copy_workspace(&wt, &wt.join("inside"), u64::MAX, None).is_err());
+    assert!(copy_workspace(&wt, &checkpoint, 1, None).is_err());
+    assert!(!checkpoint.exists());
+    let receipt = copy_workspace(&wt, &checkpoint, 10 << 20, None).unwrap();
+    assert_eq!(original, fs::read(index).unwrap());
+    assert!(copy_workspace(&checkpoint, &restored, 10 << 20, Some("wrong")).is_err());
+    assert!(!restored.exists());
+    let round = copy_workspace(&checkpoint, &restored, 10 << 20, Some(&receipt.sha256)).unwrap();
+    assert!(round.restored);
+    assert!(
+        rilldisk_core::recovery::verify_rehearsal(
+            &wt,
+            &checkpoint,
+            &restored,
+            &receipt.sha256,
+            10 << 20
+        )
+        .is_err()
+    );
+    assert_eq!(round.sha256, receipt.sha256);
+    assert_eq!(original, fs::read(restored.join(".git/index")).unwrap());
+    for path in ["README.md", "ignored.txt", "local.txt", ".gitignore"] {
+        assert_eq!(
+            fs::read(wt.join(path)).unwrap(),
+            fs::read(restored.join(path)).unwrap()
+        );
+    }
+    let staged = fixture_git()
+        .arg("-C")
+        .arg(&restored)
+        .args(["show", ":README.md"])
+        .output()
+        .unwrap();
+    assert_eq!(staged.stdout, b"staged\n");
+    assert!(copy_workspace(&wt, &restored, 10 << 20, None).is_err());
+    fs::write(checkpoint.join("local.txt"), "tampered").unwrap();
+    assert!(
+        copy_workspace(
+            &checkpoint,
+            &root.join("bad"),
+            10 << 20,
+            Some(&receipt.sha256)
+        )
+        .is_err()
+    );
+    assert!(!root.join("bad").exists());
+}
+
+#[test]
+fn ignored_build_must_not_include_the_real_git_directory() {
+    if !have_git() {
+        return;
+    }
+    for relative in ["target", "target/admin"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = rilldisk_core::simplify(temp.path().canonicalize().unwrap()).join("repo");
+        let admin = root.join(relative);
+        std::fs::create_dir_all(admin.parent().unwrap()).unwrap();
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                admin.to_str().unwrap(),
+                ".",
+            ],
+        );
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        git(&root, &["add", "Cargo.toml", ".gitignore"]);
+        git(&root, &["commit", "-qm", "initial"]);
+        let s = scan(&root, ScanOptions::default(), Arc::default()).unwrap();
+        let report = find_reclaimable(&s, now_ms());
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|c| c.path == root.join("target"))
+            .unwrap();
+        assert!(
+            !rilldisk_core::recovery::ignored_build(&root, candidate),
+            "{relative}"
+        );
+        let checkpoint = temp.path().join("checkpoint");
+        let error = rilldisk_core::recovery::copy_workspace(&root, &checkpoint, u64::MAX, None)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Git administration data"),
+            "{error}"
+        );
+        assert!(!checkpoint.exists());
+        git(&root, &["rev-parse", "--verify", "HEAD"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_preserves_and_verifies_directory_modes() {
+    use rilldisk_core::recovery::copy_workspace;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    if !have_git() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let project = t.path().join("repo");
+    fs::create_dir_all(project.join("private/readonly")).unwrap();
+    git(&project, &["init", "-q"]);
+    commit_file(&project, "base");
+    fs::write(project.join("private/readonly/file"), "contents").unwrap();
+    fs::set_permissions(project.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        project.join("private/readonly"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let backup = t.path().join("backup");
+    let restored = t.path().join("restored");
+    let receipt = copy_workspace(&project, &backup, u64::MAX, None).unwrap();
+    copy_workspace(&backup, &restored, u64::MAX, Some(&receipt.sha256)).unwrap();
+    for root in [&backup, &restored] {
+        for (dir, mode) in [("", 0o700), ("private", 0o700), ("private/readonly", 0o500)] {
+            assert_eq!(
+                fs::metadata(root.join(dir)).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+    }
+    fs::set_permissions(backup.join("private"), fs::Permissions::from_mode(0o755)).unwrap();
+    let other = t.path().join("other");
+    assert!(copy_workspace(&backup, &other, u64::MAX, Some(&receipt.sha256)).is_err());
+    assert!(!other.exists());
+    for root in [&project, &backup, &restored] {
+        fs::set_permissions(
+            root.join("private/readonly"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_rejects_git_paths_ending_in_line_breaks() {
+    if !have_git() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let project = t.path().join("repo");
+    std::fs::create_dir(&project).unwrap();
+    let admin = t.path().join("admin\n");
+    git(
+        &project,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            admin.to_str().unwrap(),
+            ".",
+        ],
+    );
+    // A trailing slash keeps Git from stripping the newline in the directory name.
+    std::fs::write(
+        project.join(".git"),
+        format!("gitdir: {}/\n", admin.display()),
+    )
+    .unwrap();
+    commit_file(&project, "base");
+    std::fs::create_dir(t.path().join("admin")).unwrap();
+    let dest = t.path().join("checkpoint");
+    let err = rilldisk_core::recovery::copy_workspace(&project, &dest, u64::MAX, None).unwrap_err();
+    assert!(err.to_string().contains("Unsupported Git path"), "{err}");
+    assert!(!dest.exists());
 }

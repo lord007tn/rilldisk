@@ -81,8 +81,8 @@ with Git checks on, which also covers worktrees not checked yet; the CLI with
 `--git`) is checked with Git again right before removal, using the read-only
 commands in [git-inspection.md](git-inspection.md); unknown or changed state is
 refused. Without a Git verdict (checks off, or the CLI without `--git`) a worktree
-takes the explicit Review-first path and nothing claims Git was asked. Git does not
-see ignored files or running programs, so worktrees stay Review first either way.
+takes the explicit Review-first path and nothing claims Git was asked. Git checks now include ignored items but cannot
+detect running programs, so worktrees stay Review first either way.
 Cleanup never runs a Git command that changes anything: removing a linked worktree
 folder leaves a stale entry in the original repository's `.git/worktrees`, and the
 result tells the user to run `git worktree prune` there once they will not restore
@@ -145,3 +145,21 @@ after the scan), files Git ignores, and a program still working in a worktree.
 * Elevation, scheduled or automatic cleanup, cleanup rules or policies, and
   restoring from the Trash inside RillDisk.
 * Secure erase.
+
+## Hibernating verified build output
+
+The CLI hibernate command is a restricted caller of the existing cleanup flow.
+It defaults to preview. Require a matching detached checkpoint and a separate
+test restoration outside the source, a complete scan, an unlocked worktree
+and the caller's explicit consent to re-read all three. Only idle, ignored
+build output with no tracked files can qualify. Never select a checkout,
+dependency folder, cache or Git administration directory. Require both the
+move-to-trash flag and interactive terminal confirmation. No unattended or
+permanent mode. On Windows, require `--check-processes` for removal and
+only check executable paths on previews that supply the flag. Repeat the
+process check after confirmation on Windows. Recheck receipts and Git
+eligibility after the prompt, including overlap with either resolved Git
+administration directory or common directory.
+Keep the original checkout, checkpoint and test restoration. The user must
+stop active work first. Neither the checks nor a receipt prevent concurrent
+writes. On the same volume, the recovery copies can use more than is saved.

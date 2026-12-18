@@ -75,7 +75,7 @@ def main():
             listed = send("tools/list")
             names = {tool["name"] for tool in listed["result"]["tools"]}
             assert names == {"allowed_roots", "start_scan", "scan_status", "query_entries",
-                             "find_reclaimable", "file_types", "cancel_scan"}, names
+                             "find_reclaimable", "file_types", "cancel_scan", "simulate_cleanup", "workspace_inventory", "compare_scans"}, names
             assert len(tool("allowed_roots", {})["roots"]) == 1
             denied = send("tools/call", {"name": "start_scan", "arguments": {"path": str(root.parent)}})
             assert "error" in denied or denied["result"].get("isError"), denied
@@ -95,6 +95,11 @@ def main():
             page = tool("query_entries", {"scan_id": job, "query": "مرحبا"})
             assert page["total"] == 1, page
             reclaim = tool("find_reclaimable", {"scan_id": job, "min_bytes": 0})
+            inventory = tool("workspace_inventory", {"scan_id": job})
+            assert inventory["total"] == 1 and not inventory["ownership_checked"], inventory
+            plan = tool("simulate_cleanup", {"scan_id": job, "recover_bytes": 10000, "idle_days": 0})
+            assert plan["total"] == 1 and plan["entries"][0]["name"] == "target", plan
+            assert plan["shortfall_bytes"] == max(0, 10000 - plan["estimated_bytes"])
             first = tool("find_reclaimable", {"scan_id": job, "min_bytes": 0, "limit": 1})
             second = tool("find_reclaimable", {"scan_id": job, "min_bytes": 0, "limit": 1,
                                                "offset": first["next_offset"]})
@@ -112,9 +117,19 @@ def main():
             # The user's protected paths hide candidates, read on every call.
             protected_file.parent.mkdir(parents=True)
             protected_file.write_text("# never touch\n" + str(root / "wt") + "\n", encoding="utf-8")
+            assert tool("workspace_inventory", {"scan_id": job})["total"] == 0
             hidden = tool("find_reclaimable", {"scan_id": job, "min_bytes": 0})
             assert [c["category"] for c in hidden["candidates"]] == ["build_output"], hidden
             assert hidden["protected_excluded"] == 1 and hidden["protected_paths_error"] is None, hidden
+            protected_file.write_text(str(root / "app"), encoding="utf-8")
+            request = {"scan_id": job, "recover_bytes": 10000, "idle_days": 0}
+            guarded = tool("simulate_cleanup", request)
+            assert guarded["protected_excluded"] == 1 and guarded["total"] == 0, guarded
+            protected_file.write_bytes(b"\xff")
+            failed = send("tools/call", {"name": "simulate_cleanup", "arguments": request})
+            assert "error" in failed or failed["result"].get("isError"), failed
+            assert "Cannot read protected paths" in json.dumps(failed), failed
+            protected_file.write_text("", encoding="utf-8")
             bad = send("tools/call", {"name": "find_reclaimable", "arguments": {"scan_id": job, "category": "photos"}})
             assert "error" in bad or bad["result"].get("isError"), bad
             types = tool("file_types", {"scan_id": job, "limit": 2})
@@ -123,6 +138,34 @@ def main():
             invalid = send("tools/call", {"name": "query_entries", "arguments": {"scan_id": job, "limit": 501}})
             assert "error" in invalid or invalid["result"].get("isError"), invalid
             assert "next_offset" in json.dumps(invalid), invalid
+            (root / "nested" / "growth.bin").write_bytes(b"y" * 4096)
+            refreshed = tool("start_scan", {"path": str(root)})["scan_id"]
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if tool("scan_status", {"scan_id": refreshed})["status"] != "running":
+                    break
+                time.sleep(0.01)
+            diff = tool("compare_scans", {"scan_id": refreshed})
+            assert diff["after_bytes"] - diff["before_bytes"] == 4096, diff
+            assert diff["folders"] == [{"name": "nested", "before_bytes": 8192, "after_bytes": 12288}], diff
+            if sys.platform.startswith("linux"):
+                # A previous scan can be complete but unsuitable for a JSON baseline.
+                bad_name = os.fsencode(root) + b"/bad-\xff"
+                os.mkdir(bad_name)
+                for attempt in range(2):
+                    if attempt:
+                        os.rmdir(bad_name)
+                    current = tool("start_scan", {"path": str(root)})["scan_id"]
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        status = tool("scan_status", {"scan_id": current})
+                        if status["status"] != "running":
+                            break
+                        time.sleep(0.01)
+                    assert status["status"] == "complete", status
+                failed = send("tools/call", {"name": "compare_scans", "arguments": {"scan_id": current}})
+                assert "error" in failed or failed["result"].get("isError"), failed
+                assert "Folder name is not Unicode" in json.dumps(failed), failed
             for index in range(3000):
                 (root / f"cancel-{index:04}").mkdir()
             for _ in range(5):

@@ -18,7 +18,20 @@ GIF frames. Never capture a real home folder for public media.
 Reclaim rules must stay metadata-only and conservative: prefer a marker file next
 to the folder over a name alone, add a false-positive case to
 `crates/rilldisk-core/tests/reclaim.rs`, and give every rule a concrete suggested
-action.
+action. Use the [storage rule form](.github/ISSUE_TEMPLATE/reclaim-rule.yml)
+to share a synthetic example and counterexample. New rules ship through
+reviewed Rust changes. The app never fetches rules from issues.
+
+For a repeatable planning check, run
+`py -3.14 scripts/measure_plan.py target/debug/rilldisk.exe` on Windows
+or `python3 scripts/measure_plan.py target/debug/rilldisk` on Unix.
+The temporary filesystem must support hard links. Four synthetic projects
+each hold a 1 MiB file. Only the old build output should be selected.
+The others are recent, hard-linked outside the scan, or missing a project
+marker. Every run checks the generated plan. Timing includes process startup,
+scanning, link verification and JSON parsing. Files were just created, so
+the first run is not a cold-cache measurement. The script never runs
+cleanup. Observed recovery stays unknown.
 
 Explain any meaningful AI assistance and verify the resulting behavior. UI
 changes need screenshots and interaction recordings when relevant. CLI/MCP-only
@@ -60,3 +73,22 @@ substantial change. Each release publishes its archives, `SHA256SUMS`,
 manually on a branch for a dry run that builds and packages every target without
 publishing. Network code belongs only in `crates/rilldisk-update`, and MCP must
 not gain update tools.
+
+## Windows distribution checks
+
+Optional Authenticode signing runs on Windows staging copies before the
+archive and MSI hashes are recorded. Provide `--sign-thumbprint` and
+`--timestamp-url` to both `package_release.py package` and
+`package_installers.py msi`. Use the publisher's Current User signing
+certificate and its RFC 3161 service. Use `--signtool` for the path to the
+Windows SDK SignTool. Inspect the chosen certificate and timestamp service
+before signing. A failed signing, verification or timestamp step stops the
+command. The default workflow remains unsigned.
+
+After finalizing a stable release locally, run
+`py -3.14 scripts/scoop_manifest.py dist rilldisk.json` with a new output
+path. It checks the archive and executable hashes against the trusted
+build manifest. Review the generated candidate and test it in an isolated
+account against published release artifacts before submitting to a bucket.
+The generator never submits or installs a package.
+`py -3.14 scripts/test_windows_distribution.py` runs offline fixture tests.

@@ -829,7 +829,7 @@ fn emit_mft(
     let mut plan: Vec<(u32, u32, bool)> = Vec::new();
     // Record -> first entry id + 1, for records with several names.
     let mut first_link: Vec<u32> = Vec::new();
-    let mut multiple: Vec<usize> = Vec::new();
+    let mut multiple = Vec::new();
     let mut listed: Vec<usize> = Vec::new();
     let mut placeholders = 0_u64;
     let mut queue = std::collections::VecDeque::from([(root_record as u32, 0_usize)]);
@@ -865,7 +865,7 @@ fn emit_mft(
                     0 => first_link[name.record as usize] = child as u32 + 1,
                     first => {
                         duplicate = true;
-                        multiple.push(first as usize - 1);
+                        multiple.push((first as usize - 1, child));
                     }
                 }
             }
@@ -944,8 +944,8 @@ fn emit_mft(
     drop(plan);
     drop(table);
     collector.account_built(base);
-    for id in multiple {
-        collector.mark_multiple_links(id);
+    for (first, other) in multiple {
+        collector.mark_multiple_links(first, other);
     }
     for id in listed {
         collector.set_fully_listed(id, true);

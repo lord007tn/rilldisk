@@ -16,12 +16,56 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
+/// Space available to this user on the filesystem containing a directory.
+/// A before/after pair also includes concurrent writes by other programs.
+#[cfg(windows)]
+pub fn available_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    let mut bytes = 0;
+    // SAFETY: terminated path and a valid writable output. Both totals are optional.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(bytes)
+}
+
+#[cfg(unix)]
+pub fn available_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: the path lives through the call. Only read the initialized result on success.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    u64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).ok()
+}
+
+pub mod activity;
 pub mod cleanup;
+pub mod comparison;
 pub mod git;
+pub mod insights;
 mod live;
 mod platform;
 pub mod protect;
 mod reclaim;
+pub mod recovery;
+pub mod search;
 mod stats;
 
 pub use cleanup::{CleanupMode, CleanupPlan, CleanupReport};
@@ -311,6 +355,8 @@ pub struct Snapshot {
     pub summary: Summary,
     pub entries: Vec<Entry>,
     children: ChildIndex,
+    // Sparse (first name, additional name) pairs. Rebuilt only by a fresh scan.
+    link_pairs: Vec<(u32, u32)>,
 }
 
 /// An entry with its full path, for JSON output and tool responses.
@@ -791,6 +837,7 @@ pub(crate) struct Collector {
     entries: Vec<Entry>,
     summary: Summary,
     links: LinkTable,
+    link_pairs: Vec<(u32, u32)>,
     /// Running totals for [`ScanControl::live`], fed by every retained entry.
     /// Absent for headless scans.
     live: Option<live::LiveTracker>,
@@ -819,7 +866,7 @@ impl Collector {
             && let Some(first) = self.links.first(identity, id)
         {
             duplicate = true;
-            self.entries[first].multiple_links = true;
+            self.mark_multiple_links(first, id);
         }
         self.accept(
             Entry {
@@ -921,8 +968,8 @@ impl Collector {
         }
     }
 
-    #[cfg(windows)]
-    pub(crate) fn mark_multiple_links(&mut self, id: usize) {
+    pub(crate) fn mark_multiple_links(&mut self, id: usize, other: usize) {
+        self.link_pairs.push((id as u32, other as u32));
         self.entries[id].multiple_links = true;
     }
 
@@ -1032,6 +1079,7 @@ impl Collector {
             entries: vec![entry],
             summary,
             links: LinkTable::default(),
+            link_pairs: Vec::new(),
             live: live.then(live::LiveTracker::new),
         })
     }
@@ -1339,6 +1387,7 @@ fn finish(
         mut entries,
         mut summary,
         links,
+        link_pairs,
         live,
     } = collector;
     if tracing() {
@@ -1405,6 +1454,7 @@ fn finish(
         summary,
         entries,
         children,
+        link_pairs,
     }
 }
 
@@ -1703,6 +1753,8 @@ impl Snapshot {
         Snapshot {
             summary,
             entries: kept,
+            // Removed links may still exist in Trash. Until rescan, omit group credit.
+            link_pairs: Vec::new(),
             children,
         }
     }

@@ -151,7 +151,7 @@ impl RillApp {
                 row(
                     ui,
                     "Idle after",
-                    "A worktree with no Git-reported changes and no commits or file changes for this long is offered by \"Select clean idle worktrees\". Ignored files and running agents are not detected.",
+                    "A worktree with no Git-reported changes and no commits or file changes for this long is offered by \"Select clean idle worktrees\". Git-reported ignored files block removal. Check running agents separately.",
                     |ui| {
                         let mut days = self.prefs.stale_days;
                         ui.add_enabled_ui(self.prefs.git_checks, |ui| {
