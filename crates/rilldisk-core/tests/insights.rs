@@ -173,6 +173,10 @@ fn comparison_checks_eof_even_for_empty_files() {
         {
             assert!(verify_pair(&a, virtual_file).is_err());
             assert!(verify_pair(virtual_file, &b).is_err());
+            fs::write(&b, fs::read(virtual_file).unwrap()).unwrap();
+            assert!(verify_pair(&b, virtual_file).is_err());
+            assert!(verify_pair(virtual_file, &b).is_err());
+            assert!(!verify_pair(&a, &b).unwrap().equal_contents);
         }
     }
 }

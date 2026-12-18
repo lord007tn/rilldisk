@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What a result covers: the entry-limit notice with a bounded rescan, and the
 //! Git worktree inventory (counts, scope and totals) above the worktree list.
-use super::{Action, Data, RillApp, frees, size_metric, worktrees::GitView};
+use super::{Action, Data, RillApp, frees, selection_size, worktrees::GitView};
 use crate::icons::{self, Icon};
 use crate::settings::SCAN_LIMITS;
 use crate::style::{self, t};
@@ -95,7 +95,7 @@ impl RillApp {
         let linked = worktrees.iter().filter(|c| c.is_linked_worktree()).count() as u64;
         let orphaned = worktrees.len() as u64 - linked;
         let outer = worktrees.iter().filter(|c| c.nested_in.is_none());
-        let size: u64 = outer.clone().map(|c| size_metric(c, self.allocated)).sum();
+        let size = selection_size(outer.clone().copied(), self.allocated);
         let known = super::allocation_known(outer.clone().copied());
         let freed: u64 = outer.map(|c| frees(c)).sum();
         let mut agents: Vec<(&str, u64)> = Vec::new();
@@ -125,9 +125,8 @@ impl RillApp {
                 ui.label(RichText::new(title).font(style::semibold(16.0)));
                 ui.label(
                     RichText::new(format!(
-                        "Under {} · {} in size · removing every one may release {} {} on disk (hard links counted). Neither figure means they are safe to remove.",
+                        "Under {} · {size} · removing all may release {} {} on disk. Check each worktree before removal.",
                         summary.root.display(),
-                        style::bytes(size),
                         super::estimate_word(known),
                         style::bytes(freed)
                     ))

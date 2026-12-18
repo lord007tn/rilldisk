@@ -522,6 +522,12 @@ fn rehearsal_and_hibernation_require_live_copies_and_confirmation() {
     ] {
         assert!(
             Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                 .current_dir(&project)
                 .args(args)
                 .status()
@@ -583,6 +589,7 @@ fn rehearsal_and_hibernation_require_live_copies_and_confirmation() {
     ];
     let plan = invoke(&args, true);
     assert_eq!(plan["build_folders"].as_array().unwrap().len(), 1);
+    assert_eq!(plan.get("process_check"), Some(&serde_json::Value::Null));
     #[cfg(windows)]
     {
         let denied = Command::new(env!("CARGO_BIN_EXE_rilldisk"))
@@ -594,7 +601,9 @@ fn rehearsal_and_hibernation_require_live_copies_and_confirmation() {
         assert_eq!(denied.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&denied.stderr).contains("--check-processes"));
         args.push("--check-processes");
-        assert_eq!(invoke(&args, true), plan);
+        let checked = invoke(&args, true);
+        assert_eq!(checked["build_folders"], plan["build_folders"]);
+        assert!(checked["process_check"]["uninspected_processes"].is_u64());
     }
     args.push("--move-to-trash");
     invoke(&args, false);

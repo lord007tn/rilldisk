@@ -494,16 +494,20 @@ async fn main() -> Result<ExitCode> {
                 let check = || verify_rehearsal(root, &checkpoint, &restored, &receipt, max_size);
                 check()?;
                 let (mut report, mut guard) = insight_report(snapshot)?;
-                #[cfg(windows)]
-                if check_processes {
-                    rilldisk_core::activity::check(&mut report, Some(&mut guard))?;
-                }
+                #[cfg(not(windows))]
+                let check_processes = false;
+                let activity = check_processes
+                    .then(|| rilldisk_core::activity::check(&mut report, Some(&mut guard)))
+                    .transpose()?;
                 guard.protect_tree(&root.join(".git"), "Git administration data");
                 let plan = insights::propose(snapshot, &report, u64::MAX, idle_days, &guard);
                 let ids: std::collections::HashSet<_> = plan.entries.into_iter().collect();
                 report.retain(|c| ids.contains(&c.entry_id) && ignored_build(root, c));
                 report.capture_cleanup_identities();
                 if move_to_trash {
+                    if let Some(check) = &activity {
+                        report_process_check("Before confirmation", check);
+                    }
                     let options = cleanup::Options {
                         permanent: false,
                         yes: false,
@@ -516,9 +520,9 @@ async fn main() -> Result<ExitCode> {
                             report.candidates.iter().all(|c| ignored_build(root, c)),
                             "Git eligibility changed. Stopping."
                         );
-                        #[cfg(windows)]
                         if check_processes {
                             let active = rilldisk_core::activity::check(&mut report.clone(), None)?;
+                            report_process_check("After confirmation", &active);
                             anyhow::ensure!(
                                 active.running_in_candidates.is_empty(),
                                 "A program is running in the selection. Stopping."
@@ -530,6 +534,7 @@ async fn main() -> Result<ExitCode> {
                     let preview = serde_json::json!({
                         "preview": true,
                         "verified_restore": true,
+                        "process_check": activity,
                         "build_folders": report.candidates
                     });
                     writeln!(writer, "{preview}")?;
@@ -930,6 +935,13 @@ fn read_baselines(paths: &[PathBuf]) -> Result<Vec<rilldisk_core::insights::Base
         series.push(scan);
     }
     Ok(series)
+}
+
+fn report_process_check(stage: &str, check: &rilldisk_core::activity::Activity) {
+    eprintln!(
+        "{stage}: {} processes could not be inspected. This check cannot establish inactivity.",
+        check.uninspected_processes
+    );
 }
 
 fn insight_report(snapshot: &Snapshot) -> Result<(ReclaimReport, rilldisk_core::cleanup::Guard)> {

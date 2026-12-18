@@ -181,6 +181,12 @@ enum Action {
 /// Scan generation, folder and metric of a sorted child list.
 type FolderRowsKey = (usize, usize, bool);
 
+struct SearchResults {
+    query: String,
+    total: usize,
+    hits: Vec<usize>,
+}
+
 pub struct RillApp {
     pub path: String,
     volumes: Vec<Volume>,
@@ -210,8 +216,8 @@ pub struct RillApp {
     pub search: String,
     search_edited: Option<f64>,
     focus_search: bool,
-    search_results: Option<(String, Vec<usize>)>,
-    search_rx: Option<mpsc::Receiver<(String, Vec<usize>)>>,
+    search_results: Option<SearchResults>,
+    search_rx: Option<mpsc::Receiver<SearchResults>>,
     /// Clean up shows safe folders or Review-first ones.
     pub cleanup_view: CleanupView,
     pub category_filter: Option<Category>,
@@ -759,8 +765,8 @@ impl RillApp {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let filter = rilldisk_core::search::Filter::parse(&query, now_ms());
-            let (_, hits) = filter.largest(&snapshot, 1000);
-            let _ = tx.send((query, hits));
+            let (total, hits) = filter.largest(&snapshot, 1000);
+            let _ = tx.send(SearchResults { query, total, hits });
         });
         self.search_rx = Some(rx);
     }
@@ -1392,11 +1398,11 @@ impl RillApp {
                 Some((style::short_count(issues), th.warn)),
             ));
         }
-        if let Some((_, hits)) = &self.search_results {
+        if let Some(results) = &self.search_results {
             tabs.push((
                 Tab::Search,
                 "Search".to_string(),
-                Some((style::short_count(hits.len() as u64), th.dim)),
+                Some((style::short_count(results.total as u64), th.dim)),
             ));
         }
         let active = tabs.iter().position(|t| t.0 == self.tab).unwrap_or(0);
@@ -2726,7 +2732,7 @@ impl RillApp {
         let shared: u64 = outer(view).map(|c| c.shared_bytes).sum();
         if shared > 0 {
             caption.push_str(&format!(
-                " {} stays on disk until all hard links are removed.",
+                " Hard-linked names total {} in logical size.",
                 style::bytes(shared)
             ));
         }
@@ -3022,7 +3028,35 @@ impl RillApp {
         p.rect_filled(tile, 10, style::alpha(color, if th.dark { 46 } else { 34 }));
         icons::paint(p, tile.shrink(9.0), category_icon(c), color);
         let text_x = tile.right() + 12.0;
-        let right_w = 150.0;
+        let git = self.git_view(c);
+        let report = match &git {
+            Some(worktrees::GitView::Ready(report)) => Some(report.as_ref()),
+            _ => None,
+        };
+        let size = frees(c);
+        // Git's last work includes the last commit, not only file times.
+        let idle_days = report.and_then(|r| r.idle_days).or(c.idle_days);
+        let idle = match idle_days {
+            Some(0) => "active today".to_string(),
+            Some(1) => "idle 1 day".to_string(),
+            Some(d) => format!("idle {d} days"),
+            None => String::new(),
+        };
+        let held = match size_metric(c, self.allocated) {
+            None => "Disk size unknown".into(),
+            Some(held) if style::bytes(held) != style::bytes(size) => {
+                let metric = if self.allocated { "on disk" } else { "size" };
+                format!("{} {metric}", style::bytes(held))
+            }
+            Some(_) => String::new(),
+        };
+        let detail = match (held.is_empty(), idle.is_empty()) {
+            (true, _) => idle,
+            (_, true) => held,
+            _ => format!("{held} · {idle}"),
+        };
+        let detail = p.layout_no_wrap(detail, style::regular(11.5), th.faint);
+        let right_w = (detail.size().x + 24.0).max(150.0);
         let text_w = card.right() - text_x - right_w;
         let mut title = c.label.to_string();
         if let Some(agent) = c.agent {
@@ -3038,17 +3072,12 @@ impl RillApp {
             w::chip_at(p, pos2(chip_x, card.top() + 20.0), "nested", th.faint);
         }
         // Worktrees: Git's verdict leads the second line, before the path.
-        let git = self.git_view(c);
         let mut path_x = text_x;
         if let Some(view) = &git {
             let (text, tint) = worktrees::chip(view);
             let chip = w::chip_at(p, pos2(text_x, card.top() + 41.0), &text, tint);
             path_x = chip.right() + 8.0;
         }
-        let report = match &git {
-            Some(worktrees::GitView::Ready(report)) => Some(report.as_ref()),
-            _ => None,
-        };
         let suggested = report.map_or(c.suggested_action.as_str(), |r| r.suggested_action.as_str());
         let path = w::fit(
             p,
@@ -3058,7 +3087,6 @@ impl RillApp {
             text_w - (path_x - text_x),
         );
         p.galley(pos2(path_x, card.top() + 34.0), path, th.dim);
-        let size = frees(c);
         p.text(
             pos2(card.right() - 16.0, card.top() + 12.0),
             Align2::RIGHT_TOP,
@@ -3070,31 +3098,9 @@ impl RillApp {
             style::semibold(15.0),
             th.text,
         );
-        // Git's last work includes the last commit, not only file times.
-        let idle_days = report.and_then(|r| r.idle_days).or(c.idle_days);
-        let idle = match idle_days {
-            Some(0) => "active today".to_string(),
-            Some(1) => "idle 1 day".to_string(),
-            Some(d) => format!("idle {d} days"),
-            None => String::new(),
-        };
-        // What it frees on disk is the big number; its size, when that differs.
-        let held = size_metric(c, self.allocated);
-        let detail = if style::bytes(held) != style::bytes(size) {
-            let metric = if self.allocated { "on disk" } else { "size" };
-            [format!("{} {metric}", style::bytes(held)), idle]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ")
-        } else {
-            idle
-        };
-        p.text(
-            pos2(card.right() - 16.0, card.top() + 34.0),
-            Align2::RIGHT_TOP,
+        p.galley(
+            pos2(card.right() - 16.0 - detail.size().x, card.top() + 34.0),
             detail,
-            style::regular(11.5),
             th.faint,
         );
         // Row actions appear on hover.
@@ -3186,10 +3192,9 @@ impl RillApp {
             pos2(inner.left(), inner.center().y - 9.0),
             Align2::LEFT_CENTER,
             format!(
-                "{} selected  ·  {} {}",
+                "{} selected  ·  {}",
                 style::plural(chosen.len() as u64, "item"),
-                style::bytes(chosen.iter().map(|c| size_metric(c, self.allocated)).sum()),
-                if self.allocated { "on disk" } else { "logical" }
+                selection_size(chosen.iter().copied(), self.allocated)
             ),
             style::semibold(14.0),
             th.text,
@@ -3252,7 +3257,7 @@ impl RillApp {
     }
 
     fn file_list(
-        &mut self,
+        &self,
         ui: &mut Ui,
         data: &Data,
         ids: &[usize],
@@ -3476,28 +3481,21 @@ impl RillApp {
         self.elevate.issues(ui, &data.snapshot.summary, scanning);
     }
 
-    fn search_tab(&mut self, ui: &mut Ui, data: &Data) -> Vec<Action> {
+    fn search_tab(&self, ui: &mut Ui, data: &Data) -> Vec<Action> {
         let th = t();
-        let Some((query, hits)) = self.search_results.clone() else {
+        let Some(SearchResults { query, total, hits }) = &self.search_results else {
             ui.add(egui::Spinner::new().color(th.accent));
             return Vec::new();
         };
-        ui.label(
-            RichText::new(format!(
-                "{} for “{}”{}",
-                match hits.len() {
-                    1 => "1 match".to_string(),
-                    n => format!("{} matches", style::count(n as u64)),
-                },
-                query,
-                if hits.len() >= 1000 {
-                    ", the 1,000 largest shown"
-                } else {
-                    ""
-                }
-            ))
-            .color(th.dim),
-        );
+        let noun = if *total == 1 { "match" } else { "matches" };
+        let mut heading = format!("{} {noun} for “{query}”", style::count(*total as u64));
+        if *total > hits.len() {
+            heading.push_str(&format!(
+                ", the {} largest shown",
+                style::count(hits.len() as u64)
+            ));
+        }
+        ui.label(RichText::new(heading).color(th.dim));
         ui.add_space(8.0);
         if hits.is_empty() {
             empty_state(
@@ -3508,7 +3506,7 @@ impl RillApp {
             );
             return Vec::new();
         }
-        self.file_list(ui, data, &hits, true, "search")
+        self.file_list(ui, data, hits, true, "search")
     }
 
     // --------------------------------------------------------------- home
@@ -4008,11 +4006,23 @@ pub(crate) fn listed(candidate: &Candidate) -> bool {
     candidate.logical_bytes > 0 || candidate.allocated_bytes.is_some_and(|b| b > 0)
 }
 
-fn size_metric(candidate: &Candidate, allocated: bool) -> u64 {
+fn size_metric(candidate: &Candidate, allocated: bool) -> Option<u64> {
     if allocated {
-        candidate.allocated_bytes.unwrap_or(0)
+        candidate.allocated_bytes
     } else {
-        candidate.logical_bytes
+        Some(candidate.logical_bytes)
+    }
+}
+
+fn selection_size<'a>(chosen: impl Iterator<Item = &'a Candidate>, allocated: bool) -> String {
+    let total: Option<u64> = chosen.map(|c| size_metric(c, allocated)).sum();
+    match total {
+        None => "On-disk size unknown".into(),
+        Some(n) => format!(
+            "{} {}",
+            style::bytes(n),
+            if allocated { "on disk" } else { "logical" }
+        ),
     }
 }
 
@@ -4667,6 +4677,76 @@ mod tests {
             self.run(vec![event(true), event(false)]);
             self.settle();
         }
+    }
+
+    #[test]
+    fn search_reports_all_matches_but_only_truncates_above_the_limit() {
+        let mut d = Driver::new("search-count");
+        for i in 0..1000 {
+            std::fs::File::create(d.root.join(format!("{i}.mp4"))).unwrap();
+        }
+        for heading in [
+            "1,000 matches for “type:video”",
+            "1,001 matches for “type:video”, the 1,000 largest shown",
+        ] {
+            d.app.install(Data::analyze(snapshot(&d.root)));
+            d.app.search = "type:video".into();
+            d.app.tab = Tab::Search;
+            d.app.run_search();
+            d.wait_for_label(heading);
+            let results = d.app.search_results.as_ref().unwrap();
+            assert_eq!(results.hits.len(), 1000);
+            assert!(
+                d.labels
+                    .contains_key(&super::style::count(results.total as u64))
+            );
+            if results.total == 1000 {
+                std::fs::File::create(d.root.join("another.mp4")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_logical_link_sizes_and_missing_allocation_distinct() {
+        let mut d = Driver::new("unknown-allocation");
+        let project = d.root.join("example");
+        std::fs::create_dir_all(project.join("target")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(project.join("target/build"), vec![1; 8192]).unwrap();
+        let mut data = Data::analyze(snapshot(&d.root));
+        let c = &mut data.reclaim.candidates[0];
+        c.allocated_bytes = None;
+        c.shared_bytes = 4096;
+        c.exclusive_bytes = 4096;
+        let mut known = c.clone();
+        known.allocated_bytes = Some(4096);
+        assert_eq!(
+            super::selection_size([&known, &*c].into_iter(), true),
+            "On-disk size unknown"
+        );
+        assert_eq!(
+            super::selection_size([&known, &*c].into_iter(), false),
+            "16.0 KB logical"
+        );
+        d.app.install(data);
+        d.app.tab = Tab::Cleanup;
+        d.app.picked.insert(0);
+        d.app.allocated = true;
+        d.settle();
+        assert!(
+            d.labels
+                .contains_key("1 item selected  ·  On-disk size unknown")
+        );
+        assert!(
+            d.labels
+                .keys()
+                .any(|text| text.contains("Hard-linked names total 4.00 KB in logical size"))
+        );
+        assert!(
+            d.labels
+                .keys()
+                .any(|text| text.starts_with("may release") && text.contains("4.00 KB"))
+        );
     }
 
     #[test]

@@ -103,27 +103,40 @@ pub fn verify_pair(left: &Path, right: &Path) -> io::Result<Comparison> {
     let mut b = open_regular(right)?;
     let first = stamp(&a)?;
     let second = stamp(&b)?;
-    let mut equal = first.size == second.size;
-    if equal {
-        const BLOCK: usize = 64 * 1024;
-        let mut x = vec![0; BLOCK];
-        let mut y = vec![0; BLOCK];
-        let mut remaining = first.size;
-        while remaining > 0 {
-            let n = remaining.min(BLOCK as u64) as usize;
-            a.read_exact(&mut x[..n])?;
-            b.read_exact(&mut y[..n])?;
-            if x[..n] != y[..n] {
-                equal = false;
-                break;
-            }
-            remaining -= n as u64;
+    let mut equal = true;
+    const BLOCK: usize = 64 * 1024;
+    let mut x = vec![0; BLOCK];
+    let mut y = vec![0; BLOCK];
+    let mut remaining = first.size.min(second.size);
+    while remaining > 0 {
+        let n = remaining.min(BLOCK as u64) as usize;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            equal = false;
+            break;
         }
+        remaining -= n as u64;
     }
-    // Some virtual files have a stable length of zero but still return bytes.
+    // When the common prefix matches, verify the boundary on both streams.
+    // A virtual file can report zero length and still yield data.
     if equal {
-        require_eof(&mut a)?;
-        require_eof(&mut b)?;
+        match first.size.cmp(&second.size) {
+            std::cmp::Ordering::Equal => {
+                require_eof(&mut a)?;
+                require_eof(&mut b)?;
+            }
+            std::cmp::Ordering::Less => {
+                require_eof(&mut a)?;
+                b.read_exact(&mut [0])?;
+                equal = false;
+            }
+            std::cmp::Ordering::Greater => {
+                require_eof(&mut b)?;
+                a.read_exact(&mut [0])?;
+                equal = false;
+            }
+        }
     }
     for (path, file, expected) in [(left, &a, &first), (right, &b, &second)] {
         if stamp(file)? != *expected || stamp(&open_regular(path)?)? != *expected {

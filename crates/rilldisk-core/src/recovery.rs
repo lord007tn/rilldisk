@@ -27,7 +27,8 @@ struct Workspace {
 
 fn git_text(root: &Path, args: &[&str]) -> Result<String> {
     let text = git::run(root, args).map_err(anyhow::Error::msg)?;
-    let value = text.trim_end_matches(['\r', '\n']);
+    // Git writes one LF. Additional line breaks may be path characters.
+    let value = text.strip_suffix('\n').unwrap_or(&text);
     ensure!(
         !value.contains(['\r', '\n', '\u{fffd}']),
         "Unsupported Git path"
@@ -155,6 +156,8 @@ impl Workspace {
             (self.common.join("objects"), PathBuf::from(".git/objects")),
             (self.root.clone(), PathBuf::new()),
         ];
+        #[cfg(unix)]
+        let mut directory_modes = Vec::new();
         let mut buf = vec![0; 128 * 1024];
         while let Some((src, relative)) = queue.pop() {
             let meta = plain(&src)?;
@@ -164,10 +167,22 @@ impl Workspace {
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             if meta.is_dir() {
-                if let Some(path) = target
-                    && !relative.as_os_str().is_empty()
-                {
-                    fs::create_dir(path)?;
+                // The destination root stays private regardless of source mode.
+                if !relative.as_os_str().is_empty() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                        let mode = meta.permissions().mode() & 0o777;
+                        hash.update(mode.to_le_bytes());
+                        if let Some(path) = target {
+                            fs::DirBuilder::new().mode(0o700).create(&path)?;
+                            directory_modes.push((path, mode));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    if let Some(path) = target {
+                        fs::create_dir(path)?;
+                    }
                 }
                 let mut entries = fs::read_dir(&src)?.collect::<std::io::Result<Vec<_>>>()?;
                 entries.sort_unstable_by_key(|e| e.file_name());
@@ -224,6 +239,12 @@ impl Workspace {
                 out.sync_all()?;
             }
             files += 1;
+        }
+        // Populate read-only trees first, then restrict children before parents.
+        #[cfg(unix)]
+        for (path, mode) in directory_modes.into_iter().rev() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
         }
         let sha256 = hash.finalize().iter().fold(String::new(), |mut s, byte| {
             use std::fmt::Write;

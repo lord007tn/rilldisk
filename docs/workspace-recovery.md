@@ -36,8 +36,10 @@ original and repeat with fresh destinations if needed.
 To request an interactive review, add `--move-to-trash` to the preview.
 On Windows, also pass `--check-processes` to allow RillDisk to look up
 running programs' executable paths before planning and again after
-confirmation. This flag is optional for a preview. The check cannot detect
-every open file, so stop active work first.
+confirmation. The preview reports `process_check.uninspected_processes`
+when requested and `process_check: null` when skipped. Interactive review
+reports the count before and after confirmation. Even a count of zero
+cannot establish inactivity, so stop active work first.
 
 The confirmation lists every selected path. The command verifies the three
 trees again before passing the selection to core cleanup. It has no permanent
@@ -50,7 +52,10 @@ using the project's normal tools when work resumes.
 The new checkout is detached at the original commit. The copy preserves
 primary file bytes and Git staging, including cases where a staged version
 differs from the working file. It omits remotes, hooks, Git config, branches,
-locks and reflogs. Keep the original repository. Verify on the same platform.
+locks and reflogs. On Unix the receipt includes ordinary read, write and
+execute permissions for files and nested directories. The new root stays
+private. Older Unix receipts without directory modes require a fresh
+checkpoint. Keep the original repository. Verify on the same platform.
 The default limit is 10 GiB per copy. Use the same `--max-size` on all three
 commands if you change it.
 
